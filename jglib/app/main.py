@@ -226,10 +226,15 @@ class JglibAddonService:
                             for b in loans:
                                 merged_loans[b["id"]] = b
 
+                            effective_max_pages = (
+                                max(100, self.history_max_pages)
+                                if (full_history or (start_date and end_date))
+                                else self.history_max_pages
+                            )
                             hist = await client.fetch_loan_history(
                                 name,
                                 known_ids=known_ids | set(merged_history.keys()),
-                                max_pages=self.history_max_pages,
+                                max_pages=effective_max_pages,
                                 full_scan=full_history or (len(known_ids) == 0),
                                 start_year=self.history_start_year,
                                 start_date=start_date,
