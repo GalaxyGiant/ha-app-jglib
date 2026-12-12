@@ -425,6 +425,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span class="pill" id="syncPill">대기 중</span>
       <span class="pill warn" id="kyoboPill" style="display:none;"></span>
       <button class="btn" id="btnSyncTop">🔄 데이터 업데이트</button>
+      <button class="btn secondary" id="btnBackHome" title="Home Assistant 대시보드로 돌아가기">🏠 홈으로</button>
     </div>
   </header>
 
@@ -1563,6 +1564,22 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
     if (btn.dataset.tab === "sync") loadLogs();
   });
+});
+
+document.getElementById("btnBackHome").addEventListener("click", () => {
+  const target = "/home-bubble/home";
+  try {
+    if (window.top && window.top !== window) {
+      window.top.history.pushState(null, "", target);
+      window.top.dispatchEvent(new Event("location-changed"));
+      return;
+    }
+  } catch (e) {}
+  try {
+    window.top.location.href = target;
+  } catch (e) {
+    window.location.href = target;
+  }
 });
 
 document.getElementById("btnSyncTop").addEventListener("click", () => triggerSync(false));
