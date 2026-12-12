@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .const import calc_d_day, make_book_id, now_kst_str, today_kst
+from .kyobo import KyoboCache, extract_series_from_kyobo_info
 from .series import build_series_summary, parse_series_and_volume
 
 _LOGGER = logging.getLogger(__name__)
@@ -204,8 +205,10 @@ class JglibStorage:
         favorite: bool | None = None,
         note: str | None = None,
         tags: list[str] | None = None,
+        series_override: str | None = None,
+        volume_override: int | None = None,
     ) -> dict[str, Any]:
-        """도서별 별점, 즐겨찾기, 한줄평 메모, 태그를 영구 저장한다."""
+        """도서별 별점, 즐겨찾기, 한줄평 메모, 태그, 수동 시리즈 지정을 영구 저장한다."""
         meta_map = self.state_data.setdefault("book_meta", {})
         cur = dict(meta_map.get(book_id) or {})
         if rating is not None:
@@ -216,11 +219,42 @@ class JglibStorage:
             cur["note"] = str(note).strip()
         if tags is not None:
             cur["tags"] = [str(t).strip() for t in tags if str(t).strip()]
+        if series_override is not None:
+            s_clean = str(series_override).strip()
+            if s_clean:
+                cur["series_override"] = s_clean
+            else:
+                cur.pop("series_override", None)
+        if volume_override is not None:
+            try:
+                v_int = int(volume_override)
+                if v_int > 0:
+                    cur["volume_override"] = v_int
+                else:
+                    cur.pop("volume_override", None)
+            except (TypeError, ValueError):
+                cur.pop("volume_override", None)
         meta_map[book_id] = cur
         self.save_state()
         return cur
 
-    def get_library_catalog(self) -> dict[str, Any]:
+    def _resolve_series(
+        self, rec: dict[str, Any], meta: dict[str, Any], kyobo: dict[str, Any] | None
+    ) -> tuple[str | None, int | None]:
+        """수동 지정 -> 도서명 파싱 -> 교보문고 시리즈 정보 순으로 (시리즈명, 권수)를 결정한다."""
+        if meta.get("series_override"):
+            return str(meta["series_override"]), meta.get("volume_override") or rec.get("volume")
+        s_name = rec.get("series")
+        vol = rec.get("volume")
+        if s_name:
+            return s_name, vol
+        if kyobo and kyobo.get("series_info"):
+            ks, kv = extract_series_from_kyobo_info(str(kyobo["series_info"]))
+            if ks:
+                return ks, kv
+        return None, None
+
+    def get_library_catalog(self, kyobo_cache: KyoboCache | None = None) -> dict[str, Any]:
         """Plex 스타일 '우리 가족 서재'용 전체 도서 카탈로그 + 연도/월별 독서 통계를 반환한다."""
         current_ids = {b["id"] for b in self.library_data.get("current_loans", [])}
         current_map = {b["id"]: b for b in self.library_data.get("current_loans", [])}
@@ -244,6 +278,12 @@ class JglibStorage:
         for bid, rec in merged.items():
             is_current = bid in current_ids
             meta = meta_map.get(bid) or {}
+            title = rec.get("title", "")
+            kyobo = kyobo_cache.get(title) if kyobo_cache else None
+            if kyobo and not kyobo.get("found"):
+                kyobo = None
+
+            s_name, vol = self._resolve_series(rec, meta, kyobo)
             loan_date = str(rec.get("loan_date") or "")
             year = loan_date[:4] if len(loan_date) >= 4 and loan_date[:4].isdigit() else ""
             ym = loan_date[:7] if len(loan_date) >= 7 else ""
@@ -258,11 +298,13 @@ class JglibStorage:
                 {
                     "id": bid,
                     "account": acc,
-                    "title": rec.get("title", ""),
-                    "author": rec.get("author", ""),
-                    "publisher": rec.get("publisher", ""),
-                    "series": rec.get("series"),
-                    "volume": rec.get("volume"),
+                    "title": title,
+                    "author": (kyobo.get("authors") if kyobo and kyobo.get("authors") else rec.get("author", "")),
+                    "publisher": (kyobo.get("publisher") if kyobo and kyobo.get("publisher") else rec.get("publisher", "")),
+                    "series": s_name,
+                    "volume": vol,
+                    "series_override": meta.get("series_override", ""),
+                    "volume_override": meta.get("volume_override"),
                     "loan_date": loan_date,
                     "return_date": rec.get("return_date"),
                     "due_date": rec.get("due_date"),
@@ -273,6 +315,8 @@ class JglibStorage:
                     "favorite": bool(meta.get("favorite", False)),
                     "note": str(meta.get("note", "")),
                     "tags": list(meta.get("tags", [])),
+                    "cover_url": kyobo.get("cover_url", "") if kyobo else "",
+                    "kyobo": kyobo,
                 }
             )
 
@@ -368,15 +412,24 @@ class JglibStorage:
 
     # --- 조회/요약 생성 ---
 
-    def get_enriched_loans(self) -> list[dict[str, Any]]:
-        """오늘 날짜(KST) 기준 D-Day와 '다 읽음' 상태를 결합한 대출중 도서 목록."""
+    def get_enriched_loans(self, kyobo_cache: KyoboCache | None = None) -> list[dict[str, Any]]:
+        """오늘 날짜(KST) 기준 D-Day, '다 읽음', 교보 표지를 결합한 대출중 도서 목록."""
         ref = today_kst()
         read_map = self.state_data.get("read", {})
+        meta_map = self.state_data.get("book_meta", {})
         result: list[dict[str, Any]] = []
         for b in self.library_data.get("current_loans", []):
             item = dict(b)
+            meta = meta_map.get(item["id"]) or {}
+            kyobo = kyobo_cache.get(item.get("title", "")) if kyobo_cache else None
+            if kyobo and not kyobo.get("found"):
+                kyobo = None
+            s_name, vol = self._resolve_series(item, meta, kyobo)
+            item["series"] = s_name
+            item["volume"] = vol
             item["d_day"] = calc_d_day(item.get("due_date"), ref)
             item["read"] = bool(read_map.get(item["id"], False))
+            item["cover_url"] = kyobo.get("cover_url", "") if kyobo else ""
             result.append(item)
 
         # 반납예정일 오름차순 (연체/임박이 최상단)
@@ -389,13 +442,41 @@ class JglibStorage:
         )
         return result
 
-    def get_series_list(self) -> list[dict[str, Any]]:
-        return build_series_summary(
-            current_loans=self.library_data.get("current_loans", []),
-            history_books=list(self.library_data.get("history", {}).values()),
+    def get_series_list(self, kyobo_cache: KyoboCache | None = None) -> list[dict[str, Any]]:
+        meta_map = self.state_data.get("book_meta", {})
+
+        def _apply_override(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            out = []
+            for r in rows:
+                d = dict(r)
+                meta = meta_map.get(d.get("id", "")) or {}
+                kyobo = kyobo_cache.get(d.get("title", "")) if kyobo_cache else None
+                if kyobo and not kyobo.get("found"):
+                    kyobo = None
+                s_name, vol = self._resolve_series(d, meta, kyobo)
+                d["series"] = s_name
+                d["volume"] = vol
+                out.append(d)
+            return out
+
+        series_list = build_series_summary(
+            current_loans=_apply_override(self.library_data.get("current_loans", [])),
+            history_books=_apply_override(list(self.library_data.get("history", {}).values())),
             completed_series=self.state_data.get("completed_series", {}),
             imported_series=self.library_data.get("imported_series", []),
         )
+        if kyobo_cache:
+            for s in series_list:
+                covers: list[str] = []
+                for b in s.get("books", []):
+                    k = kyobo_cache.get(b.get("title", ""))
+                    if k and k.get("found") and k.get("cover_url") and k["cover_url"] not in covers:
+                        covers.append(k["cover_url"])
+                        if len(covers) >= 3:
+                            break
+                s["cover_url"] = covers[0] if covers else ""
+                s["cover_urls"] = covers
+        return series_list
 
     def get_summary(self, due_soon_days: int = 3) -> dict[str, Any]:
         """MQTT 센서 및 /api/summary용 통합 요약 데이터를 반환한다."""

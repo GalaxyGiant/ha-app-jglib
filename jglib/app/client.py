@@ -150,10 +150,58 @@ def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]
     return books
 
 
+def _detect_date_filter(soup: BeautifulSoup) -> dict[str, str] | None:
+    """대출이력 페이지의 조회기간(시작일/종료일) 폼 입력 필드를 자동 감지한다."""
+    date_inputs: list[tuple[str, str]] = []
+    for inp in soup.select("input[name]"):
+        name = str(inp.get("name") or "").strip()
+        val = str(inp.get("value") or "").strip()
+        low = name.lower()
+        if any(k in low for k in ("date", "sdate", "edate", "start", "end", "from", "to", "dt")):
+            if inp.get("type", "text").lower() in ("text", "hidden", "date", ""):
+                date_inputs.append((name, val))
+
+    start_name = ""
+    end_name = ""
+    sample_val = ""
+    for name, val in date_inputs:
+        low = name.lower()
+        if not start_name and any(k in low for k in ("start", "sdate", "from", "sdt", "begin")):
+            start_name = name
+            sample_val = sample_val or val
+        elif not end_name and any(k in low for k in ("end", "edate", "to", "edt", "finish")):
+            end_name = name
+            sample_val = sample_val or val
+
+    if not (start_name and end_name):
+        # 값 자체가 날짜 형태인 input 2개 폴백
+        val_dates = [
+            (str(i.get("name") or ""), str(i.get("value") or ""))
+            for i in soup.select("input[name][value]")
+            if re.match(r"^\d{4}[.\-/]?\d{2}[.\-/]?\d{2}$", str(i.get("value") or "").strip())
+        ]
+        if len(val_dates) >= 2:
+            start_name, sample_val = val_dates[0]
+            end_name = val_dates[1][0]
+
+    if not (start_name and end_name):
+        return None
+
+    sep = "-"
+    if "." in sample_val:
+        sep = "."
+    elif "/" in sample_val:
+        sep = "/"
+    elif re.match(r"^\d{8}$", sample_val):
+        sep = ""
+
+    return {"start_name": start_name, "end_name": end_name, "sep": sep}
+
+
 def parse_loan_history_html(
     html: str, account_name: str
-) -> tuple[list[dict[str, Any]], int, str]:
-    """대출이력(list.do) HTML을 파싱해 (이력 도서 리스트, 최대 페이지 번호, 페이지 파라미터명)을 반환한다."""
+) -> tuple[list[dict[str, Any]], int, str, dict[str, str] | None]:
+    """대출이력(list.do) HTML을 파싱해 (이력 도서 리스트, 최대 페이지 번호, 페이지 파라미터명, 날짜필터)를 반환한다."""
     headers, rows = _extract_table_rows(html)
     soup = BeautifulSoup(html, "html.parser")
 
@@ -165,7 +213,9 @@ def parse_loan_history_html(
             page_param = n
             break
 
-    # 페이지네이션에서 최대 페이지 번호 추정 (오타 클래스 .pageing 및 goPage(N) 포함)
+    date_filter = _detect_date_filter(soup)
+
+    # 페이지네이션에서 최대 페이지 번호 추정 (.pageing 및 goPage(N), next/last 포함)
     max_page = 1
     for a in soup.select(
         ".pageing a, .pagination a, .paging a, .page a, a[href*='page'], a[onclick*='Page'], a[onclick*='page']"
@@ -184,7 +234,7 @@ def parse_loan_history_html(
             max_page = max(max_page, int(txt))
 
     if not rows:
-        return [], max_page, page_param
+        return [], max_page, page_param, date_filter
 
     col_title = _find_col(headers, ("도서명", "서명", "자료명", "제목"))
     col_author = _find_col(headers, ("저자", "지은이"))
@@ -242,7 +292,7 @@ def parse_loan_history_html(
             }
         )
 
-    return books, max_page, page_param
+    return books, max_page, page_param, date_filter
 
 
 class JglibClient:
@@ -357,47 +407,57 @@ class JglibClient:
         _LOGGER.info("[%s] 현재 대출중 %d권 확인", account_name, len(books))
         return books
 
-    async def fetch_loan_history(
+    async def _fetch_history_pages(
         self,
         account_name: str,
         known_ids: set[str],
-        max_pages: int = 10,
-        full_scan: bool = False,
-    ) -> list[dict[str, Any]]:
-        """대출이력을 페이지 순차 조회한다.
-
-        full_scan=False인 경우, 이미 보관된 이력 ID만 나오면 즉시 중단해 서버 부하를 줄인다.
-        """
+        seen_ids: set[str],
+        max_pages: int,
+        full_scan: bool,
+        extra_params: dict[str, str] | None = None,
+        label: str = "",
+    ) -> tuple[list[dict[str, Any]], dict[str, str] | None]:
+        """특정 조회 조건의 대출이력 페이지들을 순차 수집한다."""
         session = self._ensure_session()
         collected: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
         page = 1
         detected_max_page = 1
         page_param = "pageno"
+        detected_date_filter: dict[str, str] | None = None
+        prefix = f"{label} " if label else ""
 
         while page <= max_pages:
             await self._throttle()
-            url = (
-                LOAN_HISTORY_URL
-                if page == 1
-                else f"{LOAN_HISTORY_URL}&{page_param}={page}"
-            )
-            _LOGGER.info("[%s] 대출이력 %d페이지 조회", account_name, page)
+            params: dict[str, str] = {}
+            if extra_params:
+                params.update(extra_params)
+            if page > 1 or extra_params:
+                params[page_param] = str(page)
 
-            async with session.get(url, allow_redirects=True) as resp:
+            _LOGGER.info("[%s] %s대출이력 %d페이지 조회", account_name, prefix, page)
+            async with session.get(
+                LOAN_HISTORY_URL, params=params or None, allow_redirects=True
+            ) as resp:
                 html = await resp.text()
                 if "login.do" in str(resp.url) and 'name="password"' in html:
                     raise RuntimeError(f"[{account_name}] 대출이력 조회 중 로그인 풀림")
 
-            page_books, page_max, detected_param = parse_loan_history_html(html, account_name)
+            page_books, page_max, detected_param, date_filter = parse_loan_history_html(
+                html, account_name
+            )
             if page == 1:
                 page_param = detected_param
+                detected_date_filter = date_filter
                 detected_max_page = min(max_pages, max(1, page_max))
                 _LOGGER.info(
-                    "[%s] 대출이력 페이지네이션 감지: 최대 %d페이지 (파라미터: %s)",
+                    "[%s] %s페이지네이션 감지: 최대 %d페이지 (파라미터: %s, 기간필터: %s)",
                     account_name,
+                    prefix,
                     detected_max_page,
                     page_param,
+                    f"{date_filter['start_name']}~{date_filter['end_name']}"
+                    if date_filter
+                    else "없음",
                 )
             else:
                 detected_max_page = min(max_pages, max(detected_max_page, page_max))
@@ -408,8 +468,9 @@ class JglibClient:
             unique_on_page = [b for b in page_books if b["id"] not in seen_ids]
             if page > 1 and not unique_on_page:
                 _LOGGER.info(
-                    "[%s] %d페이지가 이전 페이지와 중복되어 이력 수집을 종료합니다.",
+                    "[%s] %s%d페이지가 이전 페이지와 중복되어 종료합니다.",
                     account_name,
+                    prefix,
                     page,
                 )
                 break
@@ -423,8 +484,9 @@ class JglibClient:
 
             if not full_scan and known_ids and new_on_page == 0:
                 _LOGGER.info(
-                    "[%s] %d페이지 이력이 모두 이미 보관 중이어서 추가 조회를 중단합니다.",
+                    "[%s] %s%d페이지 이력이 모두 이미 보관 중이어서 추가 조회를 중단합니다.",
                     account_name,
+                    prefix,
                     page,
                 )
                 break
@@ -433,8 +495,66 @@ class JglibClient:
                 break
             page += 1
 
-        _LOGGER.info("[%s] 대출이력 총 %d건 수집 완료", account_name, len(collected))
-        return collected
+        return collected, detected_date_filter
+
+    async def fetch_loan_history(
+        self,
+        account_name: str,
+        known_ids: set[str],
+        max_pages: int = 30,
+        full_scan: bool = False,
+        start_year: int = 2020,
+    ) -> list[dict[str, Any]]:
+        """대출이력을 조회한다.
+
+        full_scan=True일 때 조회기간 필터가 감지되면 올해부터 start_year까지
+        연도별로 순차 수집해 2026년 이전 과거 연도 이력도 모두 가져온다.
+        """
+        from .const import today_kst
+
+        seen_ids: set[str] = set()
+        all_books, date_filter = await self._fetch_history_pages(
+            account_name,
+            known_ids=known_ids,
+            seen_ids=seen_ids,
+            max_pages=max_pages,
+            full_scan=full_scan,
+        )
+
+        # 전체 이력 수집 시 기간 필터가 있으면 과거 연도(올해-1 ~ start_year)도 순차 조회
+        if full_scan and date_filter:
+            cur_year = today_kst().year
+            sep = date_filter["sep"]
+            empty_streak = 0
+            for yr in range(cur_year - 1, start_year - 1, -1):
+                extra = {
+                    date_filter["start_name"]: f"{yr:04d}{sep}01{sep}01",
+                    date_filter["end_name"]: f"{yr:04d}{sep}12{sep}31",
+                }
+                yr_books, _ = await self._fetch_history_pages(
+                    account_name,
+                    known_ids=known_ids,
+                    seen_ids=seen_ids,
+                    max_pages=max_pages,
+                    full_scan=True,
+                    extra_params=extra,
+                    label=f"{yr}년",
+                )
+                if yr_books:
+                    all_books.extend(yr_books)
+                    empty_streak = 0
+                else:
+                    empty_streak += 1
+                    if empty_streak >= 2:
+                        _LOGGER.info(
+                            "[%s] %d년 포함 연속 2개 연도 이력 없음 — 과거 연도 조회 종료",
+                            account_name,
+                            yr,
+                        )
+                        break
+
+        _LOGGER.info("[%s] 대출이력 총 %d건 수집 완료", account_name, len(all_books))
+        return all_books
 
     async def close(self) -> None:
         """HTTP 세션을 완전히 종료한다."""

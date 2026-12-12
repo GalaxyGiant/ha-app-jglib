@@ -12,8 +12,14 @@ configuration:
     name: "요청 간 지연 시간 (초)"
     description: "도서관 서버 부하 방지를 위한 페이지 요청 간 대기 시간(초) + 0~1.2초 랜덤 지터"
   history_max_pages:
-    name: "대출이력 최대 수집 페이지 수"
-    description: "최초 수집 시 대출이력을 몇 페이지까지 가져올지 설정 (이후에는 신규 이력만 증분 수집)"
+    name: "연도별 대출이력 최대 페이지 수"
+    description: "각 연도(또는 전체 이력) 수집 시 최대 몇 페이지까지 가져올지 설정"
+  history_start_year:
+    name: "전체 이력 수집 시작 연도"
+    description: "전체 대출이력 수집 시 몇 년도부터 조회할지 설정 (기본 2020년~올해)"
+  auto_fetch_kyobo:
+    name: "교보문고 표지·도서정보 자동 수집"
+    description: "신규 도서 수집 시 교보문고 표지 썸네일·저자·출판사·평점·해시태그를 1회 조회 후 영구 캐시합니다."
   mqtt_host:
     name: "MQTT 브로커 호스트 (비워두면 자동 감지)"
     description: "비워두면 Home Assistant Mosquitto 애드온에 자동 연결됩니다."

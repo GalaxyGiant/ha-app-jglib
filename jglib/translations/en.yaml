@@ -12,8 +12,14 @@ configuration:
     name: "Request delay (seconds)"
     description: "Minimum delay in seconds (+ 0-1.2s jitter) between requests"
   history_max_pages:
-    name: "Max loan history pages"
-    description: "Maximum pages fetched on initial history sync (subsequent syncs are incremental)"
+    name: "Max loan history pages per year"
+    description: "Maximum pages fetched per year on full history sync"
+  history_start_year:
+    name: "Full history start year"
+    description: "Earliest year to query during full loan history sync (default: 2020)"
+  auto_fetch_kyobo:
+    name: "Auto-fetch Kyobobook cover & metadata"
+    description: "Automatically fetches cover thumbnails, authors, publisher, ratings, and tags once per book and caches permanently"
   mqtt_host:
     name: "MQTT Broker Host (blank for auto-discovery)"
     description: "Auto-discovers Supervisor Mosquitto add-on when blank"

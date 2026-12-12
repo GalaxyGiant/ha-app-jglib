@@ -1,5 +1,9 @@
 # 정관도서관 대출관리 — Home Assistant Add-on Repository
 
+<p align="center">
+  <img src="jglib/logo.png" alt="정관도서관 로고" width="140" />
+</p>
+
 > ⚠️ **비공식 통합 고지**
 > 이 프로젝트는 **비공식 통합**입니다. 도서관 웹(KOLAS) 구조는 서비스 제공사의 사정에 따라 예고 없이 변경될 수 있습니다.
 

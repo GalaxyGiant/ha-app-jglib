@@ -1,13 +1,6 @@
 """정관도서관 대출관리 Ingress 웹 UI (포트 8099).
 
-따뜻한 서재/도서카드 톤(크림/브라운/딥그린 + 앰버/테라코타 D-Day 강조),
-라이트/다크 자동 대응(prefers-color-scheme), 반응형 그리드.
-5개 탭:
-  1. 📖 대출중 (계정별/반납일별 필터, D-Day 자동 계산, '다 읽음' 체크, 미독 반납 추가)
-  2. 🏛️ 우리 가족 서재 (Plex 스타일 포스터/리스트 아카이브, 통합 검색·연월필터·별점·즐겨찾기·메모·월간 통계)
-  3. 🔎 다음 권 찾기 (시리즈 통합 검색, 빠진 권/추천 다음 권 강조, 완독 토글)
-  4. 🔁 다시 빌릴 책 (미독 반납 리스트, 재대출 완료 체크, 추가/삭제)
-  5. ⚙️ 동기화 · 로그 (계정별 상태, 수동/전체 이력 수집, JSON 가져오기/내보내기, 실시간 로그)
+Plex 스타일 우리 가족 서재 + 교보문고 실제 표지 썸네일 & 상세 도서정보 + 시리즈 컬렉션 묶어보기.
 """
 
 from __future__ import annotations
@@ -73,7 +66,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
     line-height: 1.5;
   }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 16px 14px 64px; }
+  .wrap { max-width: 1140px; margin: 0 auto; padding: 16px 14px 64px; }
 
   .top-header {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
@@ -95,9 +88,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .summary-grid {
     display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 16px;
   }
-  @media (min-width: 720px) {
-    .summary-grid { grid-template-columns: repeat(4, 1fr); }
-  }
+  @media (min-width: 720px) { .summary-grid { grid-template-columns: repeat(4, 1fr); } }
   .kpi {
     background: var(--card); border: 1px solid var(--border); border-radius: 14px;
     padding: 13px 14px; box-shadow: var(--shadow);
@@ -132,18 +123,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .chip:hover { border-color: var(--primary); }
   .chip.active { background: var(--primary); color: #fff; border-color: var(--primary); }
 
-  .cards-grid {
-    display: grid; grid-template-columns: 1fr; gap: 12px;
-  }
-  @media (min-width: 720px) {
-    .cards-grid { grid-template-columns: repeat(2, 1fr); }
-  }
+  .cards-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+  @media (min-width: 720px) { .cards-grid { grid-template-columns: repeat(2, 1fr); } }
   .card {
     background: var(--card); border: 1px solid var(--border); border-radius: 14px;
     padding: 14px 16px; box-shadow: var(--shadow); transition: opacity 0.2s;
   }
   .book-card.is-read { opacity: 0.52; }
   .book-card.is-read .book-title { text-decoration: line-through; }
+
+  .loan-body { display: flex; gap: 12px; align-items: flex-start; }
+  .loan-thumb {
+    width: 62px; height: 86px; border-radius: 8px; object-fit: cover; flex-shrink: 0;
+    background: var(--card-2); border: 1px solid var(--border);
+  }
 
   .card-top {
     display: flex; align-items: center; justify-content: space-between;
@@ -160,8 +153,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .dday-badge.soon { background: var(--amber-soft); color: var(--amber); }
   .dday-badge.urgent { background: var(--terra-soft); color: var(--terra); }
 
-  .book-title { font-size: 1.02rem; font-weight: 800; margin: 0 0 6px; word-break: keep-all; }
-  .book-meta { font-size: 0.82rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; }
+  .book-title { font-size: 1rem; font-weight: 800; margin: 0 0 5px; word-break: keep-all; }
+  .book-meta { font-size: 0.81rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; }
   .card-foot {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border);
@@ -174,9 +167,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   /* Plex 스타일 서재 포스터 그리드 */
   .plex-toolbar {
-    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px;
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px;
   }
-  .plex-toolbar input[type="text"] { flex: 1; min-width: 200px; }
+  .plex-toolbar input[type="text"] { flex: 1; min-width: 190px; }
   .poster-grid {
     display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px;
   }
@@ -189,33 +182,48 @@ HTML_PAGE = r"""<!DOCTYPE html>
     transition: transform 0.15s, box-shadow 0.15s;
     display: flex; flex-direction: column;
   }
-  .poster-card:hover { transform: translateY(-3px); box-shadow: 0 10px 24px rgba(0,0,0,0.14); }
-  .poster-cover {
-    position: relative; aspect-ratio: 3 / 4; padding: 14px 12px 12px 18px;
-    color: #fff; display: flex; flex-direction: column; justify-content: space-between;
-    overflow: hidden;
+  .poster-card:hover { transform: translateY(-3px); box-shadow: 0 10px 24px rgba(0,0,0,0.16); }
+  .poster-card.collection-card {
+    border: 2px solid var(--amber);
+    box-shadow: 0 4px 0 var(--card-2), 0 7px 0 var(--border), var(--shadow);
   }
-  .poster-cover::before {
-    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 10px;
-    background: rgba(0,0,0,0.24);
+  .poster-cover {
+    position: relative; aspect-ratio: 3 / 4; padding: 12px 10px 10px 14px;
+    color: #fff; display: flex; flex-direction: column; justify-content: space-between;
+    overflow: hidden; background-size: cover; background-position: center;
+  }
+  .poster-cover.has-img { padding: 8px; }
+  .poster-cover img.cover-img {
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 0;
+  }
+  .poster-cover .cover-overlay {
+    position: relative; z-index: 1; display: flex; flex-direction: column;
+    justify-content: space-between; height: 100%;
+  }
+  .poster-cover.has-img::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(180deg, rgba(0,0,0,0.42) 0%, rgba(0,0,0,0.04) 36%, rgba(0,0,0,0.68) 100%);
+    z-index: 0;
   }
   .poster-top-row {
     display: flex; justify-content: space-between; align-items: flex-start; gap: 4px;
   }
   .poster-vol {
-    background: rgba(0,0,0,0.34); color: #fff; padding: 2px 7px; border-radius: 999px;
+    background: rgba(0,0,0,0.62); color: #fff; padding: 2px 7px; border-radius: 999px;
     font-size: 0.7rem; font-weight: 800; backdrop-filter: blur(4px);
   }
+  .poster-vol.col-badge { background: var(--amber); color: #fff; }
   .poster-title {
-    font-size: 0.96rem; font-weight: 800; line-height: 1.35;
-    display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
-    text-shadow: 0 1px 4px rgba(0,0,0,0.35); word-break: keep-all;
+    font-size: 0.92rem; font-weight: 800; line-height: 1.3;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    text-shadow: 0 1px 6px rgba(0,0,0,0.65); word-break: keep-all;
   }
   .poster-author {
-    font-size: 0.72rem; opacity: 0.88; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-size: 0.71rem; opacity: 0.92; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.65);
   }
   .poster-info {
-    padding: 9px 10px 10px; font-size: 0.78rem; color: var(--muted);
+    padding: 9px 10px 10px; font-size: 0.77rem; color: var(--muted);
     display: flex; flex-direction: column; gap: 4px;
   }
   .poster-meta-row {
@@ -223,62 +231,79 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .stars { color: #eab308; letter-spacing: 1px; font-size: 0.82rem; }
 
-  /* 서재 리스트 보기 */
   .lib-list-row {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-    padding: 11px 14px; margin-bottom: 8px; cursor: pointer; box-shadow: var(--shadow);
+    padding: 10px 12px; margin-bottom: 8px; cursor: pointer; box-shadow: var(--shadow);
   }
   .lib-list-row:hover { border-color: var(--primary); }
+  .list-thumb {
+    width: 44px; height: 62px; border-radius: 6px; object-fit: cover; flex-shrink: 0;
+    background: var(--card-2); border: 1px solid var(--border);
+  }
 
-  /* 월별 독서량 미니 차트 */
+  .series-banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--amber-soft); border: 1px solid var(--amber); border-radius: 12px;
+    padding: 10px 14px; margin-bottom: 12px; flex-wrap: wrap;
+  }
+
   .mini-chart {
     display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px;
     align-items: end; height: 96px; padding: 8px 4px 2px;
     background: var(--card-2); border-radius: 10px; margin-top: 8px;
   }
-  .mc-col {
-    display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%;
-  }
-  .mc-bar {
-    width: 100%; max-width: 20px; border-radius: 4px 4px 0 0;
-    background: var(--primary); min-height: 2px; transition: height 0.25s;
-  }
+  .mc-col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; }
+  .mc-bar { width: 100%; max-width: 20px; border-radius: 4px 4px 0 0; background: var(--primary); min-height: 2px; }
   .mc-val { font-size: 0.66rem; color: var(--muted); margin-bottom: 2px; }
   .mc-lbl { font-size: 0.68rem; color: var(--muted); margin-top: 3px; }
 
-  /* 모달 */
+  /* 모달 (Plex 상세 정보) */
   .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.58);
-    display: none; align-items: center; justify-content: center; padding: 16px; z-index: 1000;
-    backdrop-filter: blur(3px);
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.62);
+    display: none; align-items: center; justify-content: center; padding: 14px; z-index: 1000;
+    backdrop-filter: blur(4px);
   }
   .modal-backdrop.open { display: flex; }
   .modal {
     background: var(--card); border: 1px solid var(--border); border-radius: 16px;
-    max-width: 520px; width: 100%; max-height: 90vh; overflow-y: auto;
-    padding: 18px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    max-width: 620px; width: 100%; max-height: 92vh; overflow-y: auto;
+    padding: 18px; box-shadow: 0 20px 50px rgba(0,0,0,0.48);
   }
-  .star-picker { display: inline-flex; gap: 4px; font-size: 1.55rem; cursor: pointer; }
-  .star-picker span { color: var(--border); transition: color 0.1s; }
+  .modal-hero {
+    display: flex; gap: 14px; align-items: flex-start; margin-bottom: 14px;
+  }
+  .modal-cover {
+    width: 112px; min-height: 155px; border-radius: 10px; object-fit: cover; flex-shrink: 0;
+    background: var(--card-2); border: 1px solid var(--border);
+  }
+  .kyobo-box {
+    background: var(--card-2); border-radius: 11px; padding: 11px 13px; margin-bottom: 12px;
+    font-size: 0.83rem;
+  }
+  .kyobo-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+  .k-tag {
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+    padding: 2px 8px; border-radius: 999px; font-size: 0.73rem;
+  }
+  .star-picker { display: inline-flex; gap: 4px; font-size: 1.5rem; cursor: pointer; }
+  .star-picker span { color: var(--border); }
   .star-picker span.on { color: #eab308; }
 
   button.btn {
     background: var(--primary); color: #fff; border: none; border-radius: 9px;
-    padding: 8px 14px; font-size: 0.86rem; font-weight: 700; cursor: pointer;
+    padding: 8px 14px; font-size: 0.85rem; font-weight: 700; cursor: pointer;
     transition: opacity 0.15s;
   }
   button.btn:hover { opacity: 0.9; }
   button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  button.btn.secondary {
-    background: var(--card-2); color: var(--text); border: 1px solid var(--border);
-  }
+  button.btn.secondary { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
   button.btn.sm { padding: 5px 10px; font-size: 0.78rem; }
   button.btn.danger { background: var(--terra-soft); color: var(--terra); }
 
-  input[type="text"], select, textarea {
+  input[type="text"], input[type="number"], select, textarea {
     background: var(--card); color: var(--text); border: 1px solid var(--border);
-    border-radius: 9px; padding: 8px 11px; font-size: 0.88rem; font-family: inherit;
+    border-radius: 9px; padding: 8px 10px; font-size: 0.87rem; font-family: inherit;
   }
   .search-bar { display: flex; gap: 8px; margin-bottom: 12px; }
   .search-bar input { flex: 1; }
@@ -317,7 +342,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     display: inline-block; padding: 2px 7px; border-radius: 999px;
     background: var(--primary-soft); color: var(--primary); font-size: 0.7rem; font-weight: 700;
   }
-
   .toast {
     position: fixed; right: 16px; bottom: 16px; background: var(--text); color: var(--bg);
     border-radius: 10px; padding: 10px 14px; font-size: 0.86rem; font-weight: 700;
@@ -329,12 +353,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <header class="top-header">
     <div class="brand">
-      <h1>📚 정관도서관 우리 가족 서재 <span class="pill" id="verPill">v1.1.0</span></h1>
+      <h1>📚 정관도서관 우리 가족 서재 <span class="pill" id="verPill">v1.2.0</span></h1>
       <div class="brand-sub" id="updatedSub">데이터 기준일: 확인 중...</div>
     </div>
     <div class="header-actions">
       <span class="pill" id="mqttPill">MQTT 확인 중</span>
       <span class="pill" id="syncPill">대기 중</span>
+      <span class="pill warn" id="kyoboPill" style="display:none;"></span>
       <button class="btn" id="btnSyncTop">🔄 데이터 업데이트</button>
     </div>
   </header>
@@ -362,7 +387,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="cards-grid" id="loansGrid"></div>
   </section>
 
-  <!-- 탭 2: 우리 가족 서재 (Plex 스타일 전체 읽은 책 아카이브) -->
+  <!-- 탭 2: 우리 가족 서재 (Plex 스타일) -->
   <section class="tab-panel" id="tab-library">
     <div class="card" style="margin-bottom:14px;">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
@@ -375,12 +400,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="mini-chart" id="monthlyChart"></div>
     </div>
 
+    <div id="activeSeriesBanner" style="display:none;" class="series-banner">
+      <div>
+        <strong id="activeSeriesTitle" style="font-size:1rem;">시리즈</strong>
+        <div id="activeSeriesSub" style="font-size:0.82rem; color:var(--muted);"></div>
+      </div>
+      <button class="btn secondary sm" id="btnExitSeries">← 전체 서재로 돌아가기</button>
+    </div>
+
     <div class="plex-toolbar">
-      <input type="text" id="libSearch" placeholder="도서명, 시리즈, 저자, 메모, 태그, 날짜(2026-11) 검색..." />
+      <input type="text" id="libSearch" placeholder="도서명, 시리즈, 저자, 출판사, 해시태그, 메모, 날짜 검색..." />
       <select id="libAccountFilter"><option value="ALL">전체 가족</option></select>
       <select id="libYearFilter"><option value="ALL">전체 연도</option></select>
       <select id="libStatusFilter">
         <option value="ALL">전체 상태</option>
+        <option value="series_only">📚 시리즈물만</option>
         <option value="favorite">❤️ 즐겨찾기</option>
         <option value="rated">★ 별점 있음</option>
         <option value="current">📖 대출중</option>
@@ -393,10 +427,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="title_asc">가나다순</option>
         <option value="series_asc">시리즈별</option>
       </select>
-      <button class="btn secondary sm" id="btnToggleView">📋 리스트 보기</button>
+      <label class="chk-label" style="font-size:0.82rem; background:var(--card); padding:6px 10px; border-radius:9px; border:1px solid var(--border);">
+        <input type="checkbox" id="chkGroupSeries" checked /> 시리즈 묶어보기
+      </label>
+      <button class="btn secondary sm" id="btnToggleView">📋 리스트</button>
     </div>
 
-    <div style="font-size:0.82rem; color:var(--muted); margin-bottom:10px;" id="libResultCount"></div>
+    <div style="font-size:0.81rem; color:var(--muted); margin-bottom:10px;" id="libResultCount"></div>
     <div id="libraryContainer"></div>
   </section>
 
@@ -428,11 +465,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- 탭 5: 동기화 · 로그 -->
   <section class="tab-panel" id="tab-sync">
     <div class="card" style="margin-bottom:14px;">
-      <h2 style="margin:0 0 10px; font-size:1rem;">동기화 제어 & 계정 현황</h2>
+      <h2 style="margin:0 0 10px; font-size:1rem;">동기화 · 교보문고 표지 수집</h2>
       <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
         <button class="btn" id="btnSyncNow">지금 동기화 (대출중 + 신규 이력)</button>
-        <button class="btn secondary" id="btnSyncFull">📚 전체 대출이력 다시 수집</button>
-        <button class="btn secondary" id="btnExportJson">JSON 백업 다운로드</button>
+        <button class="btn secondary" id="btnSyncFull">📚 전체 연도 대출이력 수집</button>
+        <button class="btn secondary" id="btnKyoboEnrich">🖼️ 교보문고 표지·도서정보 채우기</button>
+        <button class="btn secondary" id="btnExportJson">JSON 백업</button>
       </div>
       <div class="cards-grid" id="accountStatusGrid"></div>
     </div>
@@ -453,21 +491,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </section>
 </div>
 
-<!-- 도서 상세 모달 (Plex 스타일 별점/메모/태그 관리) -->
+<!-- Plex 스타일 도서 상세 모달 -->
 <div class="modal-backdrop" id="bookModal">
   <div class="modal">
-    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:12px;">
-      <div>
-        <span class="acc-badge" id="mAccBadge">가족</span>
-        <h2 id="mTitle" style="margin:6px 0 4px; font-size:1.15rem;">도서명</h2>
-        <div id="mSub" style="font-size:0.82rem; color:var(--muted);"></div>
+    <div class="modal-hero">
+      <img id="mCoverImg" class="modal-cover" style="display:none;" alt="표지" />
+      <div style="flex:1; min-width:0;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:6px;">
+          <span class="acc-badge" id="mAccBadge">가족</span>
+          <button class="btn secondary sm" id="btnCloseModal">✕</button>
+        </div>
+        <h2 id="mTitle" style="margin:6px 0 3px; font-size:1.12rem; word-break:keep-all;">도서명</h2>
+        <div id="mSubtitle" style="font-size:0.84rem; color:var(--primary); font-weight:700; margin-bottom:4px;"></div>
+        <div id="mSub" style="font-size:0.8rem; color:var(--muted);"></div>
       </div>
-      <button class="btn secondary sm" id="btnCloseModal">✕</button>
     </div>
 
+    <!-- 교보문고 상세 정보 박스 -->
+    <div class="kyobo-box" id="mKyoboBox"></div>
+
+    <!-- 시리즈 컬렉션 관리 -->
+    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; align-items:center;">
+      <div style="flex:2; min-width:160px;">
+        <label style="display:block; font-size:0.76rem; color:var(--muted); font-weight:700; margin-bottom:3px;">📚 시리즈 컬렉션 지정/수정</label>
+        <input type="text" id="mSeriesInput" style="width:100%;" placeholder="시리즈명 (예: 흔한남매, 노는날 그림책)" />
+      </div>
+      <div style="width:86px;">
+        <label style="display:block; font-size:0.76rem; color:var(--muted); font-weight:700; margin-bottom:3px;">권수</label>
+        <input type="number" id="mVolumeInput" min="1" max="300" style="width:100%;" placeholder="권" />
+      </div>
+    </div>
+
+    <!-- 가족 별점 & 즐겨찾기 -->
     <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; background:var(--card-2); border-radius:10px; margin-bottom:12px;">
       <div>
-        <div style="font-size:0.76rem; color:var(--muted); margin-bottom:2px;">가족 별점</div>
+        <div style="font-size:0.76rem; color:var(--muted); margin-bottom:2px;">우리 가족 별점</div>
         <div class="star-picker" id="mStarPicker">
           <span data-v="1">★</span><span data-v="2">★</span><span data-v="3">★</span><span data-v="4">★</span><span data-v="5">★</span>
         </div>
@@ -476,17 +534,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div style="margin-bottom:10px;">
-      <label style="display:block; font-size:0.8rem; color:var(--muted); font-weight:700; margin-bottom:4px;">📝 한줄평 / 독후감 메모</label>
-      <textarea id="mNote" rows="3" style="width:100%;" placeholder="아이 반응, 인상 깊었던 내용, 다시 읽고 싶은 이유 등을 남겨보세요."></textarea>
+      <label style="display:block; font-size:0.78rem; color:var(--muted); font-weight:700; margin-bottom:4px;">📝 가족 한줄평 / 독후감 메모</label>
+      <textarea id="mNote" rows="2" style="width:100%;" placeholder="아이 반응, 인상 깊었던 내용, 다시 읽고 싶은 이유 등"></textarea>
     </div>
 
     <div style="margin-bottom:14px;">
-      <label style="display:block; font-size:0.8rem; color:var(--muted); font-weight:700; margin-bottom:4px;">🏷️ 태그 (쉼표로 구분)</label>
-      <input type="text" id="mTags" style="width:100%;" placeholder="예: 잠자리독서, 과학, 추천, 인생책" />
+      <label style="display:block; font-size:0.78rem; color:var(--muted); font-weight:700; margin-bottom:4px;">🏷️ 우리 가족 태그 (쉼표로 구분)</label>
+      <input type="text" id="mTags" style="width:100%;" placeholder="예: 잠자리독서, 과학, 인생책" />
     </div>
 
     <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-      <button class="btn secondary" id="mAddReborrow">🔁 다시 빌릴 책에 추가</button>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button class="btn secondary sm" id="mKyoboRefresh">🔄 교보 정보 재검색</button>
+        <button class="btn secondary sm" id="mAddReborrow">🔁 다시 빌릴 책</button>
+      </div>
       <button class="btn" id="mSaveBtn">💾 저장</button>
     </div>
   </div>
@@ -496,14 +557,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 const COVER_PALETTES = [
-  ["#245c47", "#14382b"],
-  ["#7c3a2d", "#4a1f17"],
-  ["#2c4a6e", "#1a2d45"],
-  ["#8c5a1b", "#59360c"],
-  ["#5a3b69", "#362040"],
-  ["#2b6068", "#183b40"],
-  ["#6e473b", "#422820"],
-  ["#3b593f", "#223825"],
+  ["#245c47", "#14382b"], ["#7c3a2d", "#4a1f17"], ["#2c4a6e", "#1a2d45"], ["#8c5a1b", "#59360c"],
+  ["#5a3b69", "#362040"], ["#2b6068", "#183b40"], ["#6e473b", "#422820"], ["#3b593f", "#223825"],
 ];
 
 const appState = {
@@ -511,7 +566,8 @@ const appState = {
   accFilter: "ALL",
   dueFilter: "ALL",
   seriesFilter: "remaining",
-  libView: "poster", // poster | list
+  libView: "poster",
+  activeSeries: null,
   statYear: null,
   modalBook: null,
   modalRating: 0,
@@ -556,20 +612,17 @@ function renderDdayBadge(d) {
   if (d <= (appState.data?.summary?.due_soon_days ?? 3)) return `<span class="dday-badge soon">D-${d}</span>`;
   return `<span class="dday-badge">D-${d}</span>`;
 }
-function renderStars(n) {
-  if (!n) return "";
-  return "★".repeat(n) + "☆".repeat(5 - n);
-}
+function renderStars(n) { return n ? ("★".repeat(n) + "☆".repeat(5 - n)) : ""; }
 
 async function loadData() {
   try {
     const d = await api("./api/data");
-    const wasSyncing = appState.data?.sync_in_progress;
+    const wasBusy = appState.data?.sync_in_progress || appState.data?.kyobo_in_progress;
     appState.data = d;
 
     document.getElementById("verPill").textContent = "v" + d.version;
     document.getElementById("updatedSub").textContent =
-      `데이터 기준: ${d.summary.last_updated_kst || "미수집"} · 다음 자동 동기화: ${d.next_sync_kst || "-"}`;
+      `데이터 기준: ${d.summary.last_updated_kst || "미수집"} · 표지 캐시 ${d.kyobo_cached_count || 0}권 · 다음 동기화: ${d.next_sync_kst || "-"}`;
 
     const mqttEl = document.getElementById("mqttPill");
     mqttEl.textContent = d.mqtt_connected ? "MQTT 연결됨" : "MQTT 미연결";
@@ -579,10 +632,20 @@ async function loadData() {
     syncEl.textContent = d.sync_in_progress ? d.sync_status_text : "대기 중";
     syncEl.className = "pill " + (d.sync_in_progress ? "warn" : "ok");
 
+    const kEl = document.getElementById("kyoboPill");
+    if (d.kyobo_in_progress) {
+      kEl.style.display = "inline-flex";
+      kEl.textContent = "🖼️ " + (d.kyobo_status_text || "표지 수집 중...");
+    } else {
+      kEl.style.display = "none";
+    }
+
     ["btnSyncTop", "btnSyncNow", "btnSyncFull"].forEach(id => {
       const b = document.getElementById(id);
       if (b) b.disabled = d.sync_in_progress;
     });
+    const kb = document.getElementById("btnKyoboEnrich");
+    if (kb) kb.disabled = d.kyobo_in_progress;
 
     renderSummary(d);
     renderLoanFilters(d);
@@ -593,8 +656,9 @@ async function loadData() {
     renderSeries(d);
     renderSyncTab(d);
 
-    schedulePoll(d.sync_in_progress ? 2500 : 30000);
-    if (wasSyncing && !d.sync_in_progress) await loadLogs();
+    const isBusy = d.sync_in_progress || d.kyobo_in_progress;
+    schedulePoll(isBusy ? 2500 : 30000);
+    if (wasBusy && !isBusy) await loadLogs();
   } catch (e) {
     console.error(e);
     schedulePoll(15000);
@@ -621,7 +685,7 @@ function renderSummary(d) {
     <div class="kpi">
       <div class="kpi-lbl">우리 가족 서재 (누적)</div>
       <div class="kpi-val">${d.catalog?.total_books ?? s.history_total_count}권</div>
-      <div class="kpi-sub">시리즈 ${s.series_count}종 (완독 ${s.series_completed_count}종)</div>
+      <div class="kpi-sub">시리즈 ${s.series_count}종 · 표지 ${d.kyobo_cached_count || 0}권</div>
     </div>
     <div class="kpi">
       <div class="kpi-lbl">반납 임박 (D-${s.due_soon_days} 이내)</div>
@@ -690,11 +754,16 @@ function renderLoans(d) {
         <span class="acc-badge" style="background:${getAccountColor(b.account)};">${esc(b.account)}</span>
         ${renderDdayBadge(b.d_day)}
       </div>
-      <div class="book-title">${esc(b.title)}</div>
-      <div class="book-meta">
-        <span>📅 대출 ${esc(b.loan_date || "-")}</span>
-        <span>⏰ 반납예정 ${esc(b.due_date || "-")}</span>
-        ${b.series ? `<span>📚 ${esc(b.series)} ${b.volume ? b.volume + "권" : ""}</span>` : ""}
+      <div class="loan-body">
+        ${b.cover_url ? `<img class="loan-thumb" src="${esc(b.cover_url)}" loading="lazy" alt="표지" />` : ""}
+        <div style="flex:1; min-width:0;">
+          <div class="book-title">${esc(b.title)}</div>
+          <div class="book-meta">
+            <span>📅 대출 ${esc(b.loan_date || "-")}</span>
+            <span>⏰ 반납 ${esc(b.due_date || "-")}</span>
+            ${b.series ? `<span>📚 ${esc(b.series)} ${b.volume ? b.volume + "권" : ""}</span>` : ""}
+          </div>
+        </div>
       </div>
       <div class="card-foot">
         <label class="chk-label">
@@ -702,7 +771,7 @@ function renderLoans(d) {
           다 읽음
         </label>
         <button class="btn secondary sm add-rb-btn" data-acc="${esc(b.account)}" data-title="${esc(b.title)}">
-          🔁 다시 빌릴 책에 추가
+          🔁 다시 빌릴 책
         </button>
       </div>
     </div>
@@ -732,23 +801,18 @@ function renderLoans(d) {
   });
 }
 
-/* === Plex 스타일 우리 가족 서재 === */
+/* === Plex 스타일 우리 가족 서재 (표지 + 시리즈 컬렉션) === */
 function renderLibraryControls(d) {
   const cat = d.catalog || { years: [], member_counts: {}, monthly_counts: {}, books: [] };
-
-  // 가족별 누적 배지
-  const mEl = document.getElementById("memberStatBadges");
-  mEl.innerHTML = Object.entries(cat.member_counts || {}).map(([name, cnt]) =>
+  document.getElementById("memberStatBadges").innerHTML = Object.entries(cat.member_counts || {}).map(([name, cnt]) =>
     `<span class="acc-badge" style="background:${getAccountColor(name)};">${esc(name)} ${cnt}권</span>`
   ).join("");
 
-  // 통계 연도 셀렉트
   const sy = document.getElementById("statYearSelect");
   const years = cat.years.length ? cat.years : [String(new Date().getFullYear())];
   if (!appState.statYear || !years.includes(appState.statYear)) appState.statYear = years[0];
   sy.innerHTML = years.map(y => `<option value="${y}" ${y === appState.statYear ? "selected" : ""}>${y}년</option>`).join("");
 
-  // 월별 막대차트
   const mc = cat.monthly_counts || {};
   const vals = [];
   let maxV = 1;
@@ -763,7 +827,6 @@ function renderLibraryControls(d) {
     return `<div class="mc-col"><div class="mc-val">${v || ""}</div><div class="mc-bar" style="height:${h}px; opacity:${v ? 1 : 0.2}"></div><div class="mc-lbl">${m}월</div></div>`;
   }).join("");
 
-  // 필터 드롭다운 유지
   const af = document.getElementById("libAccountFilter");
   const prevA = af.value || "ALL";
   const allAccs = [...new Set([...(d.accounts || []).map(a => a.name), ...Object.keys(cat.member_counts || {})])];
@@ -776,47 +839,14 @@ function renderLibraryControls(d) {
   if ([...yf.options].some(o => o.value === prevY)) yf.value = prevY;
 }
 
-function renderLibrary(d) {
-  const cat = d.catalog || { books: [] };
-  const q = (document.getElementById("libSearch").value || "").trim().toLowerCase();
-  const acc = document.getElementById("libAccountFilter").value;
-  const yr = document.getElementById("libYearFilter").value;
-  const st = document.getElementById("libStatusFilter").value;
-  const sort = document.getElementById("libSort").value;
-
-  let books = (cat.books || []).filter(b => {
-    if (acc !== "ALL" && b.account !== acc) return false;
-    if (yr !== "ALL" && !(b.loan_date || "").startsWith(yr)) return false;
-    if (st === "favorite" && !b.favorite) return false;
-    if (st === "rated" && !b.rating) return false;
-    if (st === "current" && !b.is_current) return false;
-    if (st === "returned" && b.is_current) return false;
-    if (q) {
-      const hay = [b.title, b.series, b.author, b.publisher, b.account, b.loan_date, b.note, ...(b.tags || [])].join(" ").toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  if (sort === "date_desc") books.sort((a,b) => (b.loan_date || "").localeCompare(a.loan_date || ""));
-  else if (sort === "date_asc") books.sort((a,b) => (a.loan_date || "").localeCompare(b.loan_date || ""));
-  else if (sort === "rating_desc") books.sort((a,b) => (b.rating - a.rating) || (b.loan_date || "").localeCompare(a.loan_date || ""));
-  else if (sort === "title_asc") books.sort((a,b) => a.title.localeCompare(b.title, "ko"));
-  else if (sort === "series_asc") books.sort((a,b) => (a.series || "ㅎ" + a.title).localeCompare(b.series || "ㅎ" + b.title, "ko") || (a.volume || 0) - (b.volume || 0));
-
-  document.getElementById("libResultCount").textContent =
-    `검색 결과 ${books.length}권 (전체 서재 ${cat.books.length}권) · 카드를 클릭하면 별점·메모·태그를 기록할 수 있습니다.`;
-
-  const container = document.getElementById("libraryContainer");
-  if (books.length === 0) {
-    container.innerHTML = '<div class="empty">조건에 맞는 책이 없습니다. [⚙️ 동기화 · 로그]에서 "전체 대출이력 다시 수집"을 눌러 과거 기록을 모아보세요!</div>';
-    return;
-  }
-
-  if (appState.libView === "poster") {
-    container.innerHTML = `<div class="poster-grid">${books.map(b => `
-      <div class="poster-card" data-bid="${esc(b.id)}">
-        <div class="poster-cover" style="background:${coverGradient(b)};">
+function renderBookPosterCard(b) {
+  const hasImg = !!b.cover_url;
+  const k = b.kyobo || {};
+  return `
+    <div class="poster-card" data-bid="${esc(b.id)}">
+      <div class="poster-cover ${hasImg ? "has-img" : ""}" style="${hasImg ? "" : "background:" + coverGradient(b) + ";"}">
+        ${hasImg ? `<img class="cover-img" src="${esc(b.cover_url)}" loading="lazy" alt="${esc(b.title)}" />` : ""}
+        <div class="cover-overlay">
           <div class="poster-top-row">
             <span class="acc-badge" style="background:${getAccountColor(b.account)};">${esc(b.account)}</span>
             <span style="display:flex; gap:3px; align-items:center;">
@@ -829,25 +859,158 @@ function renderLibrary(d) {
             ${b.author ? `<div class="poster-author">${esc(b.author)}</div>` : ""}
           </div>
         </div>
-        <div class="poster-info">
-          <div class="poster-meta-row">
-            <span>📅 ${esc(b.loan_date || "-")}</span>
-            <span class="stars">${renderStars(b.rating)}</span>
+      </div>
+      <div class="poster-info">
+        <div class="poster-meta-row">
+          <span>📅 ${esc(b.loan_date || "-")}</span>
+          <span class="stars">${renderStars(b.rating)}</span>
+        </div>
+        ${k.kyobo_rating ? `<div style="font-size:0.73rem;">🍀 ${esc(k.kyobo_rating)} ${esc(k.review_count || "")} ${esc(k.emotion || "")}</div>` : ""}
+        ${b.note ? `<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">📝 ${esc(b.note)}</div>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function renderSeriesCollectionCard(col) {
+  const hasImg = !!col.cover_url;
+  const sInfo = (appState.data?.series || []).find(s => s.series_name === col.series_name);
+  return `
+    <div class="poster-card collection-card" data-col="${esc(col.series_name)}">
+      <div class="poster-cover ${hasImg ? "has-img" : ""}" style="${hasImg ? "" : "background:" + coverGradient({ series: col.series_name }) + ";"}">
+        ${hasImg ? `<img class="cover-img" src="${esc(col.cover_url)}" loading="lazy" alt="${esc(col.series_name)}" />` : ""}
+        <div class="cover-overlay">
+          <div class="poster-top-row">
+            <span class="poster-vol col-badge">📚 시리즈 · ${col.books.length}권</span>
           </div>
-          ${b.note ? `<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">📝 ${esc(b.note)}</div>` : ""}
-          ${(b.tags && b.tags.length) ? `<div style="display:flex; gap:4px; flex-wrap:wrap;">${b.tags.slice(0,3).map(t => `<span class="tag-chip">#${esc(t)}</span>`).join("")}</div>` : ""}
+          <div>
+            <div class="poster-title">${esc(col.series_name)}</div>
+            <div class="poster-author">${esc(col.accounts.join(" · "))}</div>
+          </div>
         </div>
       </div>
-    `).join("")}</div>`;
+      <div class="poster-info">
+        <div class="poster-meta-row">
+          <span>📅 ${esc(col.latest_date || "-")}</span>
+          <span style="color:var(--amber); font-weight:700;">${sInfo ? esc(sInfo.next_recommended_text) : "컬렉션 보기 →"}</span>
+        </div>
+        ${sInfo ? `<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">📖 ${esc(sInfo.read_range)}</div>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function renderLibrary(d) {
+  const cat = d.catalog || { books: [] };
+  const q = (document.getElementById("libSearch").value || "").trim().toLowerCase();
+  const acc = document.getElementById("libAccountFilter").value;
+  const yr = document.getElementById("libYearFilter").value;
+  const st = document.getElementById("libStatusFilter").value;
+  const sort = document.getElementById("libSort").value;
+  const groupSeries = document.getElementById("chkGroupSeries").checked && !appState.activeSeries && !q;
+
+  // 시리즈 컬렉션 드릴다운 배너
+  const banner = document.getElementById("activeSeriesBanner");
+  if (appState.activeSeries) {
+    banner.style.display = "flex";
+    const sInfo = (d.series || []).find(s => s.series_name === appState.activeSeries);
+    document.getElementById("activeSeriesTitle").textContent = `📚 시리즈 컬렉션: ${appState.activeSeries}`;
+    document.getElementById("activeSeriesSub").textContent = sInfo
+      ? `총 ${sInfo.total_read}권 (${sInfo.read_range}) · 추천 다음 권: ${sInfo.next_recommended_text}`
+      : "";
   } else {
+    banner.style.display = "none";
+  }
+
+  let books = (cat.books || []).filter(b => {
+    if (appState.activeSeries && b.series !== appState.activeSeries) return false;
+    if (acc !== "ALL" && b.account !== acc) return false;
+    if (yr !== "ALL" && !(b.loan_date || "").startsWith(yr)) return false;
+    if (st === "series_only" && !b.series) return false;
+    if (st === "favorite" && !b.favorite) return false;
+    if (st === "rated" && !b.rating) return false;
+    if (st === "current" && !b.is_current) return false;
+    if (st === "returned" && b.is_current) return false;
+    if (q) {
+      const k = b.kyobo || {};
+      const hay = [
+        b.title, b.series, b.author, b.publisher, b.account, b.loan_date, b.note,
+        k.subtitle, k.series_info, ...(b.tags || []), ...(k.kyobo_tags || []),
+      ].join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (appState.activeSeries) {
+    books.sort((a,b) => (a.volume || 999) - (b.volume || 999) || (b.loan_date || "").localeCompare(a.loan_date || ""));
+  } else if (sort === "date_desc") books.sort((a,b) => (b.loan_date || "").localeCompare(a.loan_date || ""));
+  else if (sort === "date_asc") books.sort((a,b) => (a.loan_date || "").localeCompare(b.loan_date || ""));
+  else if (sort === "rating_desc") books.sort((a,b) => (b.rating - a.rating) || (b.loan_date || "").localeCompare(a.loan_date || ""));
+  else if (sort === "title_asc") books.sort((a,b) => a.title.localeCompare(b.title, "ko"));
+  else if (sort === "series_asc") books.sort((a,b) => (a.series || "ㅎ" + a.title).localeCompare(b.series || "ㅎ" + b.title, "ko") || (a.volume || 0) - (b.volume || 0));
+
+  const container = document.getElementById("libraryContainer");
+  if (books.length === 0) {
+    document.getElementById("libResultCount").textContent = "검색 결과 0권";
+    container.innerHTML = '<div class="empty">조건에 맞는 책이 없습니다.</div>';
+    return;
+  }
+
+  // Plex 스타일 시리즈 묶어보기 (2권 이상인 시리즈를 컬렉션 카드로 그룹핑)
+  if (groupSeries && appState.libView === "poster") {
+    const seriesMap = new Map();
+    books.forEach(b => {
+      if (b.series) {
+        if (!seriesMap.has(b.series)) seriesMap.set(b.series, []);
+        seriesMap.get(b.series).push(b);
+      }
+    });
+
+    const cardsHtml = [];
+    const emittedSeries = new Set();
+    let colCount = 0;
+
+    for (const b of books) {
+      if (b.series && seriesMap.get(b.series).length >= 2) {
+        if (emittedSeries.has(b.series)) continue;
+        emittedSeries.add(b.series);
+        const sBooks = seriesMap.get(b.series);
+        const cov = sBooks.find(x => x.cover_url)?.cover_url || "";
+        const accs = [...new Set(sBooks.map(x => x.account))];
+        const latest = sBooks.map(x => x.loan_date || "").sort().reverse()[0];
+        colCount++;
+        cardsHtml.push(renderSeriesCollectionCard({
+          series_name: b.series,
+          books: sBooks,
+          cover_url: cov,
+          accounts: accs,
+          latest_date: latest,
+        }));
+      } else {
+        cardsHtml.push(renderBookPosterCard(b));
+      }
+    }
+
+    document.getElementById("libResultCount").textContent =
+      `총 ${books.length}권 (시리즈 컬렉션 ${colCount}종 묶음 표시 중) · 컬렉션 또는 책을 클릭해 상세 정보를 확인하세요.`;
+    container.innerHTML = `<div class="poster-grid">${cardsHtml.join("")}</div>`;
+  } else if (appState.libView === "poster") {
+    document.getElementById("libResultCount").textContent =
+      `검색 결과 ${books.length}권 (전체 서재 ${cat.books.length}권) · 카드를 클릭하면 교보문고 정보·별점·메모·시리즈를 관리할 수 있습니다.`;
+    container.innerHTML = `<div class="poster-grid">${books.map(renderBookPosterCard).join("")}</div>`;
+  } else {
+    document.getElementById("libResultCount").textContent = `검색 결과 ${books.length}권 (전체 서재 ${cat.books.length}권)`;
     container.innerHTML = books.map(b => `
       <div class="lib-list-row" data-bid="${esc(b.id)}">
+        ${b.cover_url ? `<img class="list-thumb" src="${esc(b.cover_url)}" loading="lazy" alt="표지" />` : ""}
         <div style="flex:1; min-width:0;">
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:3px;">
             <span class="acc-badge" style="background:${getAccountColor(b.account)};">${esc(b.account)}</span>
+            ${b.series ? `<span class="tag-chip">📚 ${esc(b.series)}${b.volume ? " " + b.volume + "권" : ""}</span>` : ""}
             ${b.is_current ? '<span class="pill warn" style="padding:1px 7px; font-size:0.7rem;">대출중</span>' : ""}
             ${b.favorite ? "<span>❤️</span>" : ""}
-            <strong style="font-size:0.95rem;">${esc(b.title)}</strong>
+            <strong style="font-size:0.94rem;">${esc(b.title)}</strong>
           </div>
           <div style="font-size:0.8rem; color:var(--muted);">
             📅 대출 ${esc(b.loan_date || "-")} ${b.return_date ? `· 반납 ${esc(b.return_date)}` : ""}
@@ -866,6 +1029,13 @@ function renderLibrary(d) {
       if (book) openBookModal(book);
     });
   });
+  container.querySelectorAll("[data-col]").forEach(el => {
+    el.addEventListener("click", () => {
+      appState.activeSeries = el.dataset.col;
+      renderLibrary(appState.data);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  });
 }
 
 function openBookModal(book) {
@@ -873,17 +1043,45 @@ function openBookModal(book) {
   appState.modalRating = book.rating || 0;
   appState.modalFav = !!book.favorite;
 
+  const k = book.kyobo || {};
+  const img = document.getElementById("mCoverImg");
+  if (book.cover_url) {
+    img.src = book.cover_url;
+    img.style.display = "block";
+  } else {
+    img.style.display = "none";
+  }
+
   const badge = document.getElementById("mAccBadge");
   badge.textContent = book.account;
   badge.style.background = getAccountColor(book.account);
   document.getElementById("mTitle").textContent = book.title;
+  document.getElementById("mSubtitle").textContent = [k.subtitle, k.series_info].filter(Boolean).join(" · ");
   document.getElementById("mSub").textContent = [
-    book.series ? `시리즈: ${book.series}${book.volume ? " " + book.volume + "권" : ""}` : "",
-    book.author ? `저자: ${book.author}` : "",
     book.loan_date ? `대출일: ${book.loan_date}` : "",
     book.return_date ? `반납일: ${book.return_date}` : (book.is_current ? "현재 대출중" : ""),
+    book.library ? `소장: ${book.library}` : "",
   ].filter(Boolean).join(" · ");
 
+  const kBox = document.getElementById("mKyoboBox");
+  if (k && k.found) {
+    kBox.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap;">
+        <strong>📖 교보문고 도서 정보</strong>
+        ${k.detail_url ? `<a href="${esc(k.detail_url)}" target="_blank" rel="noopener" style="color:var(--primary); font-weight:700; text-decoration:none; font-size:0.8rem;">교보문고에서 보기 ↗</a>` : ""}
+      </div>
+      ${k.authors ? `<div><strong>저자/참여:</strong> ${esc(k.authors)}</div>` : ""}
+      ${(k.publisher || k.publish_date) ? `<div><strong>출판:</strong> ${esc([k.publisher, k.publish_date].filter(Boolean).join(" · "))}</div>` : ""}
+      ${k.sale_price ? `<div><strong>가격:</strong> ${esc(k.sale_price)} ${k.orig_price ? `<span style="text-decoration:line-through; color:var(--muted);">${esc(k.orig_price)}</span>` : ""}</div>` : ""}
+      ${k.kyobo_rating ? `<div><strong>교보 평점:</strong> 🍀 ${esc(k.kyobo_rating)} ${esc(k.review_count || "")} ${k.emotion ? `/ ${esc(k.emotion)}` : ""}</div>` : ""}
+      ${(k.kyobo_tags && k.kyobo_tags.length) ? `<div class="kyobo-tags">${k.kyobo_tags.map(t => `<span class="k-tag">${esc(t)}</span>`).join("")}</div>` : ""}
+    `;
+  } else {
+    kBox.innerHTML = `<div style="color:var(--muted);">아직 교보문고 상세 정보가 없습니다. 아래 <strong>🔄 교보 정보 재검색</strong> 버튼을 눌러 표지와 상세 정보를 가져올 수 있습니다.</div>`;
+  }
+
+  document.getElementById("mSeriesInput").value = book.series || "";
+  document.getElementById("mVolumeInput").value = book.volume || "";
   document.getElementById("mNote").value = book.note || "";
   document.getElementById("mTags").value = (book.tags || []).join(", ");
   updateModalWidgets();
@@ -962,23 +1160,28 @@ function renderSeries(d) {
   }
   grid.innerHTML = list.map(s => `
     <div class="card">
-      <div class="card-top">
-        <strong style="font-size:1.05rem;">${esc(s.series_name)}</strong>
-        <span class="pill ok">총 ${s.total_read}권 읽음</span>
-      </div>
-      <div class="rec-box ${s.completed ? "done" : ""}">
-        <strong>${s.completed ? "✅ 완독 완료" : "👉 추천 다음 권: " + esc(s.next_recommended_text)}</strong>
-        ${!s.completed && s.missing_range ? `<div>빠진 권: ${esc(s.missing_range)}</div>` : ""}
-      </div>
-      <div class="book-meta" style="margin-top:8px;">
-        <span>📖 읽은 권: ${esc(s.read_range)}</span>
-        <span>🗓️ 최근 대출: ${esc(s.latest_loan_month || "-")}</span>
+      <div style="display:flex; gap:12px; align-items:flex-start;">
+        ${s.cover_url ? `<img class="loan-thumb" src="${esc(s.cover_url)}" loading="lazy" alt="표지" />` : ""}
+        <div style="flex:1; min-width:0;">
+          <div class="card-top">
+            <strong style="font-size:1.03rem;">${esc(s.series_name)}</strong>
+            <span class="pill ok">총 ${s.total_read}권</span>
+          </div>
+          <div class="rec-box ${s.completed ? "done" : ""}">
+            <strong>${s.completed ? "✅ 완독 완료" : "👉 추천 다음 권: " + esc(s.next_recommended_text)}</strong>
+            ${!s.completed && s.missing_range ? `<div>빠진 권: ${esc(s.missing_range)}</div>` : ""}
+          </div>
+          <div class="book-meta">
+            <span>📖 ${esc(s.read_range)}</span>
+            <span>🗓️ ${esc(s.latest_loan_month || "-")}</span>
+          </div>
+        </div>
       </div>
       <div class="card-foot">
-        <span style="font-size:0.78rem; color:var(--muted);">${(s.accounts || []).join(" · ")}</span>
+        <button class="btn secondary sm open-series-btn" data-sname="${esc(s.series_name)}">🏛️ 서재에서 묶어보기</button>
         <label class="chk-label">
           <input type="checkbox" class="series-done-chk" data-name="${esc(s.series_name)}" ${s.completed ? "checked" : ""} />
-          완독 표시
+          완독
         </label>
       </div>
     </div>
@@ -992,6 +1195,13 @@ function renderSeries(d) {
         body: JSON.stringify({ type: "series_completed", id: chk.dataset.name, value: chk.checked }),
       });
       await loadData();
+    });
+  });
+  grid.querySelectorAll(".open-series-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      appState.activeSeries = btn.dataset.sname;
+      document.querySelector('.tab-btn[data-tab="library"]').click();
+      renderLibrary(appState.data);
     });
   });
 }
@@ -1043,7 +1253,6 @@ async function triggerSync(fullHistory) {
   } catch (e) { showToast("동기화 실패: " + e.message); }
 }
 
-// 탭 & 버튼 이벤트
 document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
@@ -1059,8 +1268,19 @@ document.getElementById("btnSyncNow").addEventListener("click", () => triggerSyn
 document.getElementById("btnSyncFull").addEventListener("click", () => triggerSync(true));
 document.getElementById("btnRefreshLogs").addEventListener("click", loadLogs);
 
-// 서재 필터/정렬/보기 전환
-["libSearch", "libAccountFilter", "libYearFilter", "libStatusFilter", "libSort"].forEach(id => {
+document.getElementById("btnKyoboEnrich").addEventListener("click", async () => {
+  try {
+    const res = await api("./api/kyobo/enrich", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: false }),
+    });
+    showToast(res.message || "교보문고 표지 수집을 시작했습니다.");
+    await loadData();
+  } catch (e) { showToast("요청 실패: " + e.message); }
+});
+
+["libSearch", "libAccountFilter", "libYearFilter", "libStatusFilter", "libSort", "chkGroupSeries"].forEach(id => {
   const ev = id === "libSearch" ? "input" : "change";
   document.getElementById(id).addEventListener(ev, () => { if (appState.data) renderLibrary(appState.data); });
 });
@@ -1070,11 +1290,14 @@ document.getElementById("statYearSelect").addEventListener("change", e => {
 });
 document.getElementById("btnToggleView").addEventListener("click", () => {
   appState.libView = appState.libView === "poster" ? "list" : "poster";
-  document.getElementById("btnToggleView").textContent = appState.libView === "poster" ? "📋 리스트 보기" : "🎴 포스터 보기";
+  document.getElementById("btnToggleView").textContent = appState.libView === "poster" ? "📋 리스트" : "🎴 포스터";
+  if (appState.data) renderLibrary(appState.data);
+});
+document.getElementById("btnExitSeries").addEventListener("click", () => {
+  appState.activeSeries = null;
   if (appState.data) renderLibrary(appState.data);
 });
 
-// 모달 이벤트
 document.getElementById("btnCloseModal").addEventListener("click", () => document.getElementById("bookModal").classList.remove("open"));
 document.getElementById("bookModal").addEventListener("click", e => {
   if (e.target.id === "bookModal") document.getElementById("bookModal").classList.remove("open");
@@ -1094,6 +1317,8 @@ document.getElementById("mSaveBtn").addEventListener("click", async () => {
   if (!appState.modalBook) return;
   const note = document.getElementById("mNote").value.trim();
   const tags = document.getElementById("mTags").value.split(",").map(s => s.trim()).filter(Boolean);
+  const series_override = document.getElementById("mSeriesInput").value.trim();
+  const volRaw = document.getElementById("mVolumeInput").value.trim();
   await api("./api/book-meta", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1103,11 +1328,28 @@ document.getElementById("mSaveBtn").addEventListener("click", async () => {
       favorite: appState.modalFav,
       note,
       tags,
+      series_override,
+      volume_override: volRaw ? Number(volRaw) : 0,
     }),
   });
   document.getElementById("bookModal").classList.remove("open");
-  showToast("도서 기록을 저장했습니다.");
+  showToast("도서 기록과 시리즈 정보를 저장했습니다.");
   await loadData();
+});
+document.getElementById("mKyoboRefresh").addEventListener("click", async () => {
+  if (!appState.modalBook) return;
+  showToast("교보문고에서 도서 정보를 찾는 중...");
+  try {
+    const res = await api("./api/kyobo/book", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: appState.modalBook.title, author: appState.modalBook.author || "" }),
+    });
+    showToast(res.data?.found ? "교보문고 정보를 업데이트했습니다!" : "교보문고에서 일치하는 도서를 찾지 못했습니다.");
+    await loadData();
+    const updated = (appState.data?.catalog?.books || []).find(x => x.id === appState.modalBook.id);
+    if (updated) openBookModal(updated);
+  } catch (e) { showToast("조회 실패: " + e.message); }
 });
 document.getElementById("mAddReborrow").addEventListener("click", async () => {
   if (!appState.modalBook) return;
@@ -1124,7 +1366,6 @@ document.getElementById("mAddReborrow").addEventListener("click", async () => {
   await loadData();
 });
 
-// 다시 빌릴 책 & 시리즈 & Import/Export
 document.getElementById("btnAddReborrow").addEventListener("click", async () => {
   const account = document.getElementById("rbAccount").value;
   const title = document.getElementById("rbTitle").value.trim();
@@ -1205,14 +1446,17 @@ def create_web_app(service: JglibAddonService) -> web.Application:
                 "mqtt_connected": service.mqtt.is_connected if service.mqtt else False,
                 "sync_in_progress": service.sync_in_progress,
                 "sync_status_text": service.sync_status_text,
+                "kyobo_in_progress": service.kyobo_in_progress,
+                "kyobo_status_text": service.kyobo_status_text,
+                "kyobo_cached_count": service.kyobo_cache.count_found(),
                 "next_sync_kst": service.next_sync_kst,
                 "last_error": service.last_error,
                 "accounts": service.configured_accounts_public(),
                 "summary": service.storage.get_summary(service.due_soon_days),
-                "loans": service.storage.get_enriched_loans(),
-                "catalog": service.storage.get_library_catalog(),
+                "loans": service.storage.get_enriched_loans(service.kyobo_cache),
+                "catalog": service.storage.get_library_catalog(service.kyobo_cache),
                 "reborrow_list": service.storage.state_data.get("reborrow_list", []),
-                "series": service.storage.get_series_list(),
+                "series": service.storage.get_series_list(service.kyobo_cache),
             }
         )
 
@@ -1247,8 +1491,29 @@ def create_web_app(service: JglibAddonService) -> web.Application:
             favorite=body.get("favorite"),
             note=body.get("note"),
             tags=body.get("tags"),
+            series_override=body.get("series_override"),
+            volume_override=body.get("volume_override"),
         )
         return web.json_response({"ok": True, "meta": meta})
+
+    async def handle_kyobo_enrich(request: web.Request) -> web.Response:
+        if service.kyobo_in_progress:
+            return web.json_response({"error": "이미 교보문고 표지 수집이 진행 중입니다."}, status=409)
+        try:
+            body: dict[str, Any] = await request.json()
+        except Exception:
+            body = {}
+        force = bool(body.get("force", False))
+        asyncio.create_task(service.run_kyobo_enrich(force=force))
+        return web.json_response({"ok": True, "message": "교보문고 표지·도서정보 수집을 시작했습니다."})
+
+    async def handle_kyobo_book(request: web.Request) -> web.Response:
+        body: dict[str, Any] = await request.json()
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return web.json_response({"error": "도서명이 필요합니다."}, status=400)
+        data = await service.enrich_single_book(title, str(body.get("author") or ""))
+        return web.json_response({"ok": True, "data": data})
 
     async def handle_add_reborrow(request: web.Request) -> web.Response:
         body: dict[str, Any] = await request.json()
@@ -1290,7 +1555,7 @@ def create_web_app(service: JglibAddonService) -> web.Application:
         return web.json_response(
             {
                 "ok": True,
-                "message": "전체 이력 수집을 시작했습니다."
+                "message": "전체 연도 대출이력 수집을 시작했습니다."
                 if full_history
                 else "정관도서관 동기화를 시작했습니다.",
             }
@@ -1304,6 +1569,8 @@ def create_web_app(service: JglibAddonService) -> web.Application:
     app.router.add_get("/api/data", handle_data)
     app.router.add_post("/api/state", handle_state)
     app.router.add_post("/api/book-meta", handle_book_meta)
+    app.router.add_post("/api/kyobo/enrich", handle_kyobo_enrich)
+    app.router.add_post("/api/kyobo/book", handle_kyobo_book)
     app.router.add_post("/api/reborrow", handle_add_reborrow)
     app.router.add_delete("/api/reborrow/{item_id}", handle_delete_reborrow)
     app.router.add_post("/api/import", handle_import)

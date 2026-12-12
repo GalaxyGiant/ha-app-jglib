@@ -21,12 +21,14 @@ from .const import (
     DEFAULT_ACCOUNT_COLORS,
     DEFAULT_DUE_SOON_DAYS,
     DEFAULT_HISTORY_MAX_PAGES,
+    DEFAULT_HISTORY_START_YEAR,
     DEFAULT_MQTT_TOPIC_PREFIX,
     DEFAULT_REQUEST_DELAY_SECONDS,
     DEFAULT_SYNC_INTERVAL_MINUTES,
     KST,
     now_kst,
 )
+from .kyobo import KyoboCache, fetch_kyobo_book_info
 from .mqtt_bridge import MqttBridge
 from .storage import JglibStorage
 from .web import create_web_app
@@ -35,6 +37,7 @@ _LOGGER = logging.getLogger("jglib")
 OPTIONS_PATH = Path("/data/options.json")
 DATA_PATH = Path("/data/library_data.json")
 STATE_PATH = Path("/data/state.json")
+KYOBO_CACHE_PATH = Path("/data/kyobo_cache.json")
 
 
 class MemoryLogHandler(logging.Handler):
@@ -96,6 +99,7 @@ class JglibAddonService:
         self.options = options
         self.log_handler = log_handler
         self.storage = JglibStorage(DATA_PATH, STATE_PATH)
+        self.kyobo_cache = KyoboCache(KYOBO_CACHE_PATH)
 
         raw_accounts = options.get("accounts") or []
         self.accounts: list[dict[str, Any]] = []
@@ -124,10 +128,17 @@ class JglibAddonService:
         self.history_max_pages = int(
             options.get("history_max_pages", DEFAULT_HISTORY_MAX_PAGES)
         )
+        self.history_start_year = int(
+            options.get("history_start_year", DEFAULT_HISTORY_START_YEAR)
+        )
+        self.auto_fetch_kyobo = bool(options.get("auto_fetch_kyobo", True))
 
         self.mqtt: MqttBridge | None = None
         self._sync_lock = asyncio.Lock()
+        self._kyobo_lock = asyncio.Lock()
         self.sync_in_progress = False
+        self.kyobo_in_progress = False
+        self.kyobo_status_text = ""
         self.sync_status_text = "대기 중"
         self.last_error: str | None = None
         self.next_sync_kst: str | None = None
@@ -201,6 +212,7 @@ class JglibAddonService:
                             known_ids=known_ids,
                             max_pages=self.history_max_pages,
                             full_scan=full_history or (len(known_ids) == 0),
+                            start_year=self.history_start_year,
                         )
                         self.storage.update_account_data(name, current_loans, history_books)
                         synced.append(name)
@@ -215,10 +227,76 @@ class JglibAddonService:
                 self.publish_mqtt()
                 if failed:
                     self.last_error = "; ".join(failed)
+                if self.auto_fetch_kyobo and synced:
+                    asyncio.create_task(self.run_kyobo_enrich(force=False))
                 return {"ok": len(synced) > 0, "synced": synced, "failed": failed}
             finally:
                 self.sync_in_progress = False
                 self.sync_status_text = "대기 중"
+
+    async def run_kyobo_enrich(self, force: bool = False) -> dict[str, Any]:
+        """서재의 모든 도서에 대해 교보문고 표지·상세 정보를 순차 조회해 영구 캐시한다."""
+        if self._kyobo_lock.locked():
+            return {"ok": False, "error": "이미 교보문고 표지 수집이 진행 중입니다."}
+
+        async with self._kyobo_lock:
+            self.kyobo_in_progress = True
+            self.kyobo_status_text = "교보문고 표지 수집 준비 중..."
+            try:
+                catalog = self.storage.get_library_catalog(self.kyobo_cache)
+                targets: list[tuple[str, str]] = []
+                seen_keys: set[str] = set()
+                for b in catalog["books"]:
+                    title = str(b.get("title") or "").strip()
+                    if not title:
+                        continue
+                    key = title.lower()
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    if force or not self.kyobo_cache.has(title):
+                        targets.append((title, str(b.get("author") or "")))
+
+                if not targets:
+                    _LOGGER.info("교보문고 표지 수집: 새로 조회할 도서가 없습니다.")
+                    return {"ok": True, "fetched": 0}
+
+                _LOGGER.info("교보문고 표지·도서정보 수집 시작: %d권", len(targets))
+                fetched = 0
+                timeout = aiohttp.ClientTimeout(total=15)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    for idx, (title, author) in enumerate(targets, start=1):
+                        if self._stop_event.is_set():
+                            break
+                        self.kyobo_status_text = f"교보문고 표지 수집 ({idx}/{len(targets)})"
+                        data = await fetch_kyobo_book_info(session, title, author)
+                        self.kyobo_cache.put(title, data)
+                        if data.get("found"):
+                            fetched += 1
+                        if idx < len(targets):
+                            await asyncio.sleep(1.1)
+
+                _LOGGER.info(
+                    "교보문고 표지 수집 완료: %d/%d권 매칭 (전체 캐시 %d권)",
+                    fetched,
+                    len(targets),
+                    self.kyobo_cache.count_found(),
+                )
+                return {"ok": True, "fetched": fetched, "total": len(targets)}
+            except Exception as err:
+                _LOGGER.error("교보문고 표지 수집 오류: %s", err)
+                return {"ok": False, "error": str(err)}
+            finally:
+                self.kyobo_in_progress = False
+                self.kyobo_status_text = ""
+
+    async def enrich_single_book(self, title: str, author: str = "") -> dict[str, Any]:
+        """단일 도서의 교보문고 정보를 즉시 재검색해 캐시에 반영한다."""
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            data = await fetch_kyobo_book_info(session, title, author)
+        self.kyobo_cache.put(title, data)
+        return data
 
     async def scheduler_loop(self) -> None:
         if self.sync_interval_minutes <= 0:
@@ -260,6 +338,7 @@ class JglibAddonService:
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self.storage.load()
+        self.kyobo_cache.load()
 
         mqtt_host = str(self.options.get("mqtt_host") or "").strip()
         mqtt_port = int(self.options.get("mqtt_port") or 1883)
