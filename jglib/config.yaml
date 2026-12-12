@@ -1,5 +1,5 @@
 name: "정관도서관 대출관리"
-version: "1.0.1"
+version: "1.1.0"
 slug: "jglib"
 description: "부산 정관도서관 가족 계정 통합 도서 대출 현황, 시리즈 관리, 반납 알림 및 MQTT 연동 애드온"
 arch:
@@ -35,7 +35,7 @@ options:
   sync_interval_minutes: 360
   due_soon_days: 3
   request_delay_seconds: 3
-  history_max_pages: 10
+  history_max_pages: 20
   mqtt_host: ""
   mqtt_port: 1883
   mqtt_username: ""
@@ -51,7 +51,7 @@ schema:
   sync_interval_minutes: "int(0,10080)"
   due_soon_days: "int(0,14)"
   request_delay_seconds: "int(1,30)"
-  history_max_pages: "int(1,50)"
+  history_max_pages: "int(1,100)"
   mqtt_host: "str?"
   mqtt_port: "int(1,65535)"
   mqtt_username: "str?"

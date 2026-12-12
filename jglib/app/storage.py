@@ -49,6 +49,7 @@ class JglibStorage:
             "read": {},  # book_id -> bool
             "reborrow_list": [],  # [{id, account, title, memo, reborrowed, added_at}]
             "completed_series": {},  # series_name -> bool
+            "book_meta": {},  # book_id -> {rating: int, favorite: bool, note: str, tags: list[str]}
         }
 
     def load(self) -> None:
@@ -194,6 +195,95 @@ class JglibStorage:
     def set_series_completed(self, series_name: str, completed: bool) -> None:
         self.state_data.setdefault("completed_series", {})[series_name] = bool(completed)
         self.save_state()
+
+    def set_book_meta(
+        self,
+        book_id: str,
+        *,
+        rating: int | None = None,
+        favorite: bool | None = None,
+        note: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """도서별 별점, 즐겨찾기, 한줄평 메모, 태그를 영구 저장한다."""
+        meta_map = self.state_data.setdefault("book_meta", {})
+        cur = dict(meta_map.get(book_id) or {})
+        if rating is not None:
+            cur["rating"] = max(0, min(5, int(rating)))
+        if favorite is not None:
+            cur["favorite"] = bool(favorite)
+        if note is not None:
+            cur["note"] = str(note).strip()
+        if tags is not None:
+            cur["tags"] = [str(t).strip() for t in tags if str(t).strip()]
+        meta_map[book_id] = cur
+        self.save_state()
+        return cur
+
+    def get_library_catalog(self) -> dict[str, Any]:
+        """Plex 스타일 '우리 가족 서재'용 전체 도서 카탈로그 + 연도/월별 독서 통계를 반환한다."""
+        current_ids = {b["id"] for b in self.library_data.get("current_loans", [])}
+        current_map = {b["id"]: b for b in self.library_data.get("current_loans", [])}
+        read_map = self.state_data.get("read", {})
+        meta_map = self.state_data.get("book_meta", {})
+
+        merged: dict[str, dict[str, Any]] = {}
+        for bid, rec in self.library_data.get("history", {}).items():
+            merged[bid] = dict(rec)
+        for bid, rec in current_map.items():
+            if bid in merged:
+                merged[bid].update(rec)
+            else:
+                merged[bid] = dict(rec)
+
+        books: list[dict[str, Any]] = []
+        years_set: set[str] = set()
+        monthly_counts: dict[str, int] = {}
+        member_counts: dict[str, int] = {}
+
+        for bid, rec in merged.items():
+            is_current = bid in current_ids
+            meta = meta_map.get(bid) or {}
+            loan_date = str(rec.get("loan_date") or "")
+            year = loan_date[:4] if len(loan_date) >= 4 and loan_date[:4].isdigit() else ""
+            ym = loan_date[:7] if len(loan_date) >= 7 else ""
+            if year:
+                years_set.add(year)
+            if ym:
+                monthly_counts[ym] = monthly_counts.get(ym, 0) + 1
+            acc = str(rec.get("account") or "공통")
+            member_counts[acc] = member_counts.get(acc, 0) + 1
+
+            books.append(
+                {
+                    "id": bid,
+                    "account": acc,
+                    "title": rec.get("title", ""),
+                    "author": rec.get("author", ""),
+                    "publisher": rec.get("publisher", ""),
+                    "series": rec.get("series"),
+                    "volume": rec.get("volume"),
+                    "loan_date": loan_date,
+                    "return_date": rec.get("return_date"),
+                    "due_date": rec.get("due_date"),
+                    "library": rec.get("library", "정관도서관"),
+                    "is_current": is_current,
+                    "read": bool(read_map.get(bid, False)) or (not is_current),
+                    "rating": int(meta.get("rating", 0)),
+                    "favorite": bool(meta.get("favorite", False)),
+                    "note": str(meta.get("note", "")),
+                    "tags": list(meta.get("tags", [])),
+                }
+            )
+
+        books.sort(key=lambda x: (x["loan_date"] or "", x["title"]), reverse=True)
+        return {
+            "total_books": len(books),
+            "years": sorted(years_set, reverse=True),
+            "monthly_counts": monthly_counts,
+            "member_counts": member_counts,
+            "books": books,
+        }
 
     def import_json_payload(self, payload: dict[str, Any]) -> dict[str, int]:
         """외부 JSON(대출중/이력/미독 반납/시리즈)을 가져와 병합·갱신한다."""

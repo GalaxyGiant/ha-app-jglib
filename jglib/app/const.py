@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from slugify import slugify
 
 ADDON_NAME = "정관도서관 대출관리"
-ADDON_VERSION = "1.0.1"
+ADDON_VERSION = "1.1.0"
 
 BASE_URL = "https://library.gijang.go.kr"
 LOGIN_URL = f"{BASE_URL}/jglib/kolas/user/login.do?mId=0607000000"
@@ -20,7 +20,7 @@ LOAN_HISTORY_URL = f"{BASE_URL}/jglib/kolas/mylibrary/book/loan/list.do?mId=0602
 DEFAULT_SYNC_INTERVAL_MINUTES = 360
 DEFAULT_DUE_SOON_DAYS = 3
 DEFAULT_REQUEST_DELAY_SECONDS = 3
-DEFAULT_HISTORY_MAX_PAGES = 10
+DEFAULT_HISTORY_MAX_PAGES = 20
 DEFAULT_MQTT_TOPIC_PREFIX = "jglib"
 
 REQUEST_TIMEOUT_SECONDS = 25

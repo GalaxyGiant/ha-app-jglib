@@ -83,6 +83,8 @@ def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]
         return []
 
     col_title = _find_col(headers, ("도서명", "서명", "자료명", "제목"))
+    col_author = _find_col(headers, ("저자", "지은이"))
+    col_pub = _find_col(headers, ("출판사", "발행처"))
     col_loan = _find_col(headers, ("대출일", "대출일자"))
     col_due = _find_col(headers, ("반납예정", "반납기한", "예정일"))
     col_status = _find_col(headers, ("상태", "대출상태", "연장"))
@@ -96,6 +98,9 @@ def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]
             title = max(cells, key=len, default="")
         if not title or "없습니다" in title:
             continue
+
+        author = cells[col_author] if col_author is not None and col_author < len(cells) else ""
+        publisher = cells[col_pub] if col_pub is not None and col_pub < len(cells) else ""
 
         loan_date = (
             normalize_date_str(cells[col_loan])
@@ -131,6 +136,8 @@ def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]
                 "id": make_book_id(account_name, title, loan_date),
                 "account": account_name,
                 "title": title,
+                "author": author,
+                "publisher": publisher,
                 "series": series_name,
                 "volume": volume,
                 "loan_date": loan_date,
@@ -143,27 +150,45 @@ def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]
     return books
 
 
-def parse_loan_history_html(html: str, account_name: str) -> tuple[list[dict[str, Any]], int]:
-    """대출이력(list.do) HTML을 파싱해 (이력 도서 리스트, 최대 페이지 번호)를 반환한다."""
+def parse_loan_history_html(
+    html: str, account_name: str
+) -> tuple[list[dict[str, Any]], int, str]:
+    """대출이력(list.do) HTML을 파싱해 (이력 도서 리스트, 최대 페이지 번호, 페이지 파라미터명)을 반환한다."""
     headers, rows = _extract_table_rows(html)
     soup = BeautifulSoup(html, "html.parser")
 
-    # 페이지네이션에서 최대 페이지 번호 추정
+    # 페이지 파라미터명 자동 감지 (정관도서관 KOLAS 기본: pageno)
+    page_param = "pageno"
+    for inp in soup.select("input[name]"):
+        n = str(inp.get("name") or "")
+        if n.lower() in ("pageno", "pageindex", "cpage", "page"):
+            page_param = n
+            break
+
+    # 페이지네이션에서 최대 페이지 번호 추정 (오타 클래스 .pageing 및 goPage(N) 포함)
     max_page = 1
-    for a in soup.select(".pagination a, .paging a, .page a, a[href*='page'], a[onclick*='page']"):
+    for a in soup.select(
+        ".pageing a, .pagination a, .paging a, .page a, a[href*='page'], a[onclick*='Page'], a[onclick*='page']"
+    ):
         href = str(a.get("href") or "")
         onclick = str(a.get("onclick") or "")
         txt = a.get_text(strip=True)
         for src in (href, onclick):
-            for m in re.finditer(r"(?:page|pageIndex|cPage)[=:(,\s'\"]+(\d+)", src, re.I):
+            for m in re.finditer(
+                r"(?:goPage|fn_egov_link_page|pageno|pageIndex|cPage|page)[=:(,\s'\"]+(\d+)",
+                src,
+                re.I,
+            ):
                 max_page = max(max_page, int(m.group(1)))
         if txt.isdigit():
             max_page = max(max_page, int(txt))
 
     if not rows:
-        return [], max_page
+        return [], max_page, page_param
 
     col_title = _find_col(headers, ("도서명", "서명", "자료명", "제목"))
+    col_author = _find_col(headers, ("저자", "지은이"))
+    col_pub = _find_col(headers, ("출판사", "발행처"))
     col_loan = _find_col(headers, ("대출일", "대출일자"))
     col_return = _find_col(headers, ("반납일", "반납일자", "반납예정"))
     col_lib = _find_col(headers, ("도서관", "소장처", "자료실"))
@@ -176,6 +201,8 @@ def parse_loan_history_html(html: str, account_name: str) -> tuple[list[dict[str
         if not title or "없습니다" in title:
             continue
 
+        author = cells[col_author] if col_author is not None and col_author < len(cells) else ""
+        publisher = cells[col_pub] if col_pub is not None and col_pub < len(cells) else ""
         loan_date = (
             normalize_date_str(cells[col_loan])
             if col_loan is not None and col_loan < len(cells)
@@ -205,6 +232,8 @@ def parse_loan_history_html(html: str, account_name: str) -> tuple[list[dict[str
                 "id": make_book_id(account_name, title, loan_date),
                 "account": account_name,
                 "title": title,
+                "author": author,
+                "publisher": publisher,
                 "series": series_name,
                 "volume": volume,
                 "loan_date": loan_date,
@@ -213,7 +242,7 @@ def parse_loan_history_html(html: str, account_name: str) -> tuple[list[dict[str
             }
         )
 
-    return books, max_page
+    return books, max_page, page_param
 
 
 class JglibClient:
@@ -341,12 +370,18 @@ class JglibClient:
         """
         session = self._ensure_session()
         collected: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         page = 1
         detected_max_page = 1
+        page_param = "pageno"
 
         while page <= max_pages:
             await self._throttle()
-            url = LOAN_HISTORY_URL if page == 1 else f"{LOAN_HISTORY_URL}&page={page}"
+            url = (
+                LOAN_HISTORY_URL
+                if page == 1
+                else f"{LOAN_HISTORY_URL}&{page_param}={page}"
+            )
             _LOGGER.info("[%s] 대출이력 %d페이지 조회", account_name, page)
 
             async with session.get(url, allow_redirects=True) as resp:
@@ -354,15 +389,34 @@ class JglibClient:
                 if "login.do" in str(resp.url) and 'name="password"' in html:
                     raise RuntimeError(f"[{account_name}] 대출이력 조회 중 로그인 풀림")
 
-            page_books, page_max = parse_loan_history_html(html, account_name)
+            page_books, page_max, detected_param = parse_loan_history_html(html, account_name)
             if page == 1:
+                page_param = detected_param
                 detected_max_page = min(max_pages, max(1, page_max))
+                _LOGGER.info(
+                    "[%s] 대출이력 페이지네이션 감지: 최대 %d페이지 (파라미터: %s)",
+                    account_name,
+                    detected_max_page,
+                    page_param,
+                )
+            else:
+                detected_max_page = min(max_pages, max(detected_max_page, page_max))
 
             if not page_books:
                 break
 
+            unique_on_page = [b for b in page_books if b["id"] not in seen_ids]
+            if page > 1 and not unique_on_page:
+                _LOGGER.info(
+                    "[%s] %d페이지가 이전 페이지와 중복되어 이력 수집을 종료합니다.",
+                    account_name,
+                    page,
+                )
+                break
+
             new_on_page = 0
-            for b in page_books:
+            for b in unique_on_page:
+                seen_ids.add(b["id"])
                 if b["id"] not in known_ids:
                     new_on_page += 1
                 collected.append(b)
