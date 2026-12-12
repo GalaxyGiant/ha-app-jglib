@@ -1,0 +1,366 @@
+"""정관도서관 영구 저장소 (/data/library_data.json, /data/state.json).
+
+- library_data.json: 현재 대출중 도서, 누적 대출이력, 수동 임포트 시리즈, 계정별 동기화 기록
+- state.json: 도서별 '다 읽음' 체크, '다시 빌릴 책(미독 반납)' 목록 및 재대출 완료 체크, 시리즈 완독 여부
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+from .const import calc_d_day, make_book_id, now_kst_str, today_kst
+from .series import build_series_summary, parse_series_and_volume
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _atomic_write(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class JglibStorage:
+    """도서 데이터 및 사용자 체크 상태 영구 관리자."""
+
+    def __init__(
+        self,
+        data_path: str | Path = "/data/library_data.json",
+        state_path: str | Path = "/data/state.json",
+    ) -> None:
+        self._data_path = Path(data_path)
+        self._state_path = Path(state_path)
+
+        self.library_data: dict[str, Any] = {
+            "version": 1,
+            "last_updated_kst": None,
+            "accounts_status": {},
+            "current_loans": [],
+            "history": {},  # book_id -> record
+            "imported_series": [],
+        }
+        self.state_data: dict[str, Any] = {
+            "version": 1,
+            "read": {},  # book_id -> bool
+            "reborrow_list": [],  # [{id, account, title, memo, reborrowed, added_at}]
+            "completed_series": {},  # series_name -> bool
+        }
+
+    def load(self) -> None:
+        if self._data_path.exists():
+            try:
+                raw = json.loads(self._data_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.library_data.update(raw)
+                    _LOGGER.info(
+                        "도서 데이터 로드 완료 (대출중 %d권, 누적 이력 %d건)",
+                        len(self.library_data.get("current_loans", [])),
+                        len(self.library_data.get("history", {})),
+                    )
+            except Exception as err:
+                _LOGGER.error("library_data.json 로드 실패: %s", err)
+
+        if self._state_path.exists():
+            try:
+                raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.state_data.update(raw)
+                    _LOGGER.info(
+                        "체크 상태 로드 완료 (다 읽음 %d건, 다시 빌릴 책 %d건)",
+                        sum(1 for v in self.state_data.get("read", {}).values() if v),
+                        len(self.state_data.get("reborrow_list", [])),
+                    )
+            except Exception as err:
+                _LOGGER.error("state.json 로드 실패: %s", err)
+
+    def save_data(self) -> None:
+        _atomic_write(self._data_path, self.library_data)
+
+    def save_state(self) -> None:
+        _atomic_write(self._state_path, self.state_data)
+
+    def has_any_data(self) -> bool:
+        return bool(
+            self.library_data.get("current_loans")
+            or self.library_data.get("history")
+            or self.library_data.get("last_updated_kst")
+        )
+
+    def known_history_ids(self, account_name: str) -> set[str]:
+        return {
+            bid
+            for bid, rec in self.library_data.get("history", {}).items()
+            if rec.get("account") == account_name
+        }
+
+    def update_account_data(
+        self,
+        account_name: str,
+        current_loans: list[dict[str, Any]],
+        history_books: list[dict[str, Any]],
+        error: str | None = None,
+    ) -> None:
+        """특정 계정의 최신 대출현황과 대출이력을 병합 저장한다."""
+        now_str = now_kst_str()
+        if error:
+            self.library_data.setdefault("accounts_status", {})[account_name] = {
+                "ok": False,
+                "error": error,
+                "last_synced_kst": now_str,
+            }
+            self.save_data()
+            return
+
+        # 해당 계정의 기존 대출중 목록만 교체
+        others = [
+            b
+            for b in self.library_data.get("current_loans", [])
+            if b.get("account") != account_name
+        ]
+        self.library_data["current_loans"] = others + current_loans
+
+        # 대출이력은 누적 병합 (기존 이력 보존)
+        hist_map: dict[str, dict[str, Any]] = self.library_data.setdefault("history", {})
+        for b in history_books:
+            hist_map[b["id"]] = b
+        for b in current_loans:
+            if b["id"] not in hist_map:
+                hist_map[b["id"]] = {
+                    "id": b["id"],
+                    "account": b["account"],
+                    "title": b["title"],
+                    "series": b.get("series"),
+                    "volume": b.get("volume"),
+                    "loan_date": b.get("loan_date"),
+                    "return_date": None,
+                    "library": b.get("library", "정관도서관"),
+                }
+
+        self.library_data["last_updated_kst"] = now_str
+        self.library_data.setdefault("accounts_status", {})[account_name] = {
+            "ok": True,
+            "error": None,
+            "loan_count": len(current_loans),
+            "history_count": sum(
+                1 for r in hist_map.values() if r.get("account") == account_name
+            ),
+            "last_synced_kst": now_str,
+        }
+        self.save_data()
+
+    # --- 사용자 체크 상태 및 미독 반납 목록 관리 ---
+
+    def set_read_state(self, book_id: str, read: bool) -> None:
+        self.state_data.setdefault("read", {})[book_id] = bool(read)
+        self.save_state()
+
+    def set_reborrow_checked(self, item_id: str, reborrowed: bool) -> bool:
+        for item in self.state_data.setdefault("reborrow_list", []):
+            if item.get("id") == item_id:
+                item["reborrowed"] = bool(reborrowed)
+                self.save_state()
+                return True
+        return False
+
+    def add_reborrow_item(self, account: str, title: str, memo: str = "") -> dict[str, Any]:
+        clean_title = title.strip()
+        item_id = make_book_id(account, clean_title, now_kst_str())
+        item = {
+            "id": item_id,
+            "account": account.strip() or "공통",
+            "title": clean_title,
+            "memo": memo.strip(),
+            "reborrowed": False,
+            "added_at": now_kst_str()[:10],
+        }
+        self.state_data.setdefault("reborrow_list", []).insert(0, item)
+        self.save_state()
+        return item
+
+    def delete_reborrow_item(self, item_id: str) -> bool:
+        items = self.state_data.setdefault("reborrow_list", [])
+        before = len(items)
+        self.state_data["reborrow_list"] = [it for it in items if it.get("id") != item_id]
+        if len(self.state_data["reborrow_list"]) != before:
+            self.save_state()
+            return True
+        return False
+
+    def set_series_completed(self, series_name: str, completed: bool) -> None:
+        self.state_data.setdefault("completed_series", {})[series_name] = bool(completed)
+        self.save_state()
+
+    def import_json_payload(self, payload: dict[str, Any]) -> dict[str, int]:
+        """외부 JSON(대출중/이력/미독 반납/시리즈)을 가져와 병합·갱신한다."""
+        imported_loans = 0
+        imported_history = 0
+        imported_reborrow = 0
+        imported_series = 0
+
+        if isinstance(payload.get("current_loans"), list):
+            cleaned: list[dict[str, Any]] = []
+            for b in payload["current_loans"]:
+                if not isinstance(b, dict) or not b.get("title"):
+                    continue
+                acc = str(b.get("account") or "공통")
+                title = str(b["title"]).strip()
+                loan_date = b.get("loan_date")
+                s_name, vol = parse_series_and_volume(title)
+                cleaned.append(
+                    {
+                        "id": b.get("id") or make_book_id(acc, title, loan_date),
+                        "account": acc,
+                        "title": title,
+                        "series": b.get("series") or s_name,
+                        "volume": b.get("volume") if b.get("volume") is not None else vol,
+                        "loan_date": loan_date,
+                        "due_date": b.get("due_date"),
+                        "status": b.get("status", "대출중"),
+                        "library": b.get("library", "정관도서관"),
+                    }
+                )
+            self.library_data["current_loans"] = cleaned
+            imported_loans = len(cleaned)
+
+        if isinstance(payload.get("history"), list):
+            hist_map = self.library_data.setdefault("history", {})
+            for b in payload["history"]:
+                if not isinstance(b, dict) or not b.get("title"):
+                    continue
+                acc = str(b.get("account") or "공통")
+                title = str(b["title"]).strip()
+                loan_date = b.get("loan_date")
+                bid = b.get("id") or make_book_id(acc, title, loan_date)
+                s_name, vol = parse_series_and_volume(title)
+                hist_map[bid] = {
+                    "id": bid,
+                    "account": acc,
+                    "title": title,
+                    "series": b.get("series") or s_name,
+                    "volume": b.get("volume") if b.get("volume") is not None else vol,
+                    "loan_date": loan_date,
+                    "return_date": b.get("return_date"),
+                    "library": b.get("library", "정관도서관"),
+                }
+                imported_history += 1
+
+        if isinstance(payload.get("series"), list):
+            self.library_data["imported_series"] = payload["series"]
+            imported_series = len(payload["series"])
+
+        if isinstance(payload.get("reborrow_list"), list):
+            existing_keys = {
+                (it.get("account"), it.get("title"))
+                for it in self.state_data.get("reborrow_list", [])
+            }
+            for it in payload["reborrow_list"]:
+                if not isinstance(it, dict) or not it.get("title"):
+                    continue
+                acc = str(it.get("account") or "공통")
+                title = str(it["title"]).strip()
+                if (acc, title) not in existing_keys:
+                    self.add_reborrow_item(acc, title, str(it.get("memo") or ""))
+                    imported_reborrow += 1
+
+        self.library_data["last_updated_kst"] = now_kst_str()
+        self.save_data()
+        return {
+            "current_loans": imported_loans,
+            "history": imported_history,
+            "series": imported_series,
+            "reborrow_list": imported_reborrow,
+        }
+
+    # --- 조회/요약 생성 ---
+
+    def get_enriched_loans(self) -> list[dict[str, Any]]:
+        """오늘 날짜(KST) 기준 D-Day와 '다 읽음' 상태를 결합한 대출중 도서 목록."""
+        ref = today_kst()
+        read_map = self.state_data.get("read", {})
+        result: list[dict[str, Any]] = []
+        for b in self.library_data.get("current_loans", []):
+            item = dict(b)
+            item["d_day"] = calc_d_day(item.get("due_date"), ref)
+            item["read"] = bool(read_map.get(item["id"], False))
+            result.append(item)
+
+        # 반납예정일 오름차순 (연체/임박이 최상단)
+        result.sort(
+            key=lambda x: (
+                x["d_day"] if x["d_day"] is not None else 9999,
+                x.get("account", ""),
+                x.get("title", ""),
+            )
+        )
+        return result
+
+    def get_series_list(self) -> list[dict[str, Any]]:
+        return build_series_summary(
+            current_loans=self.library_data.get("current_loans", []),
+            history_books=list(self.library_data.get("history", {}).values()),
+            completed_series=self.state_data.get("completed_series", {}),
+            imported_series=self.library_data.get("imported_series", []),
+        )
+
+    def get_summary(self, due_soon_days: int = 3) -> dict[str, Any]:
+        """MQTT 센서 및 /api/summary용 통합 요약 데이터를 반환한다."""
+        loans = self.get_enriched_loans()
+        due_soon = [
+            b for b in loans if b["d_day"] is not None and b["d_day"] <= due_soon_days
+        ]
+        overdue = [b for b in loans if b["d_day"] is not None and b["d_day"] < 0]
+
+        nearest_book = next((b for b in loans if b["due_date"]), None)
+        nearest_due_date = nearest_book["due_date"] if nearest_book else None
+        nearest_d_day = nearest_book["d_day"] if nearest_book else None
+
+        # 날짜별 그룹
+        due_groups: dict[str, list[dict[str, Any]]] = {}
+        for b in loans:
+            key = b.get("due_date") or "미정"
+            due_groups.setdefault(key, []).append(
+                {
+                    "account": b["account"],
+                    "title": b["title"],
+                    "d_day": b["d_day"],
+                    "read": b["read"],
+                }
+            )
+
+        reborrow_items = self.state_data.get("reborrow_list", [])
+        pending_reborrow = [it for it in reborrow_items if not it.get("reborrowed")]
+
+        series_list = self.get_series_list()
+        completed_series_count = sum(1 for s in series_list if s["completed"])
+
+        # 푸시 알림에 바로 쓰기 좋은 요약 문구
+        summary_lines: list[str] = []
+        for b in due_soon:
+            dd = b["d_day"]
+            tag = f"연체 {abs(dd)}일" if dd < 0 else ("오늘 반납" if dd == 0 else f"D-{dd}")
+            summary_lines.append(f"[{b['account']}] {b['title']} ({b['due_date']}, {tag})")
+
+        return {
+            "today_kst": today_kst().isoformat(),
+            "last_updated_kst": self.library_data.get("last_updated_kst"),
+            "total_loans": len(loans),
+            "due_soon_days": due_soon_days,
+            "due_soon_count": len(due_soon),
+            "overdue_count": len(overdue),
+            "nearest_due_date": nearest_due_date,
+            "nearest_d_day": nearest_d_day,
+            "reborrow_pending_count": len(pending_reborrow),
+            "reborrow_total_count": len(reborrow_items),
+            "series_count": len(series_list),
+            "series_completed_count": completed_series_count,
+            "history_total_count": len(self.library_data.get("history", {})),
+            "due_soon_books": due_soon,
+            "overdue_books": overdue,
+            "due_groups": due_groups,
+            "summary_text": "\n".join(summary_lines) if summary_lines else "반납 임박 도서 없음",
+        }

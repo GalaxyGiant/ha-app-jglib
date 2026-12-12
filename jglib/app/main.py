@@ -1,0 +1,343 @@
+"""정관도서관 HA 애드온 메인 진입점 및 스케줄러."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import signal
+from collections import deque
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+
+from .client import JglibClient
+from .const import (
+    ADDON_VERSION,
+    DEFAULT_ACCOUNT_COLORS,
+    DEFAULT_DUE_SOON_DAYS,
+    DEFAULT_HISTORY_MAX_PAGES,
+    DEFAULT_MQTT_TOPIC_PREFIX,
+    DEFAULT_REQUEST_DELAY_SECONDS,
+    DEFAULT_SYNC_INTERVAL_MINUTES,
+    KST,
+    now_kst,
+)
+from .mqtt_bridge import MqttBridge
+from .storage import JglibStorage
+from .web import create_web_app
+
+_LOGGER = logging.getLogger("jglib")
+OPTIONS_PATH = Path("/data/options.json")
+DATA_PATH = Path("/data/library_data.json")
+STATE_PATH = Path("/data/state.json")
+
+
+class MemoryLogHandler(logging.Handler):
+    """웹 UI 실시간 로그 뷰어용 링 버퍼."""
+
+    def __init__(self, max_entries: int = 300) -> None:
+        super().__init__()
+        self._buffer: deque[dict[str, str]] = deque(maxlen=max_entries)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._buffer.append(
+                {
+                    "time": datetime.fromtimestamp(record.created, tz=KST).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                    "level": record.levelname,
+                    "message": self.format(record),
+                }
+            )
+        except Exception:
+            pass
+
+    def get_logs(self) -> list[dict[str, str]]:
+        return list(self._buffer)
+
+
+def _load_options() -> dict[str, Any]:
+    if OPTIONS_PATH.exists():
+        return json.loads(OPTIONS_PATH.read_text(encoding="utf-8"))
+    return {}
+
+
+async def _discover_supervisor_mqtt() -> dict[str, Any]:
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        return {}
+    url = "http://supervisor/services/mqtt"
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = (await resp.json()).get("data") or {}
+                    _LOGGER.info(
+                        "Supervisor MQTT 자동 감지: %s:%s", data.get("host"), data.get("port")
+                    )
+                    return data
+    except Exception as err:
+        _LOGGER.warning("Supervisor MQTT 자동 감지 실패: %s", err)
+    return {}
+
+
+class JglibAddonService:
+    """정관도서관 애드온 핵심 서비스."""
+
+    def __init__(self, options: dict[str, Any], log_handler: MemoryLogHandler) -> None:
+        self.options = options
+        self.log_handler = log_handler
+        self.storage = JglibStorage(DATA_PATH, STATE_PATH)
+
+        raw_accounts = options.get("accounts") or []
+        self.accounts: list[dict[str, Any]] = []
+        for idx, acc in enumerate(raw_accounts):
+            if not isinstance(acc, dict) or not acc.get("name"):
+                continue
+            self.accounts.append(
+                {
+                    "name": str(acc["name"]).strip(),
+                    "username": str(acc.get("username") or "").strip(),
+                    "password": str(acc.get("password") or ""),
+                    "color": str(
+                        acc.get("color")
+                        or DEFAULT_ACCOUNT_COLORS[idx % len(DEFAULT_ACCOUNT_COLORS)]
+                    ),
+                }
+            )
+
+        self.sync_interval_minutes = int(
+            options.get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES)
+        )
+        self.due_soon_days = int(options.get("due_soon_days", DEFAULT_DUE_SOON_DAYS))
+        self.request_delay_seconds = int(
+            options.get("request_delay_seconds", DEFAULT_REQUEST_DELAY_SECONDS)
+        )
+        self.history_max_pages = int(
+            options.get("history_max_pages", DEFAULT_HISTORY_MAX_PAGES)
+        )
+
+        self.mqtt: MqttBridge | None = None
+        self._sync_lock = asyncio.Lock()
+        self.sync_in_progress = False
+        self.sync_status_text = "대기 중"
+        self.last_error: str | None = None
+        self.next_sync_kst: str | None = None
+        self._stop_event = asyncio.Event()
+
+    def configured_accounts_public(self) -> list[dict[str, Any]]:
+        """비밀번호를 제외한 계정 메타 정보 목록."""
+        status_map = self.storage.library_data.get("accounts_status", {})
+        result: list[dict[str, Any]] = []
+        for acc in self.accounts:
+            name = acc["name"]
+            result.append(
+                {
+                    "name": name,
+                    "color": acc["color"],
+                    "configured": bool(acc["username"] and acc["password"]),
+                    "status": status_map.get(name),
+                }
+            )
+        return result
+
+    def publish_mqtt(self) -> None:
+        if self.mqtt:
+            self.mqtt.publish_all(self.storage, self.accounts, self.due_soon_days)
+
+    async def handle_mqtt_command(self, command: str) -> None:
+        if command == "sync_now":
+            asyncio.create_task(self.run_sync(full_history=False))
+        elif command == "sync_full_history":
+            asyncio.create_task(self.run_sync(full_history=True))
+        else:
+            _LOGGER.warning("알 수 없는 MQTT 명령: %s", command)
+
+    async def run_sync(self, full_history: bool = False) -> dict[str, Any]:
+        """등록된 모든 가족 계정을 순차 조회하고 완료 즉시 세션을 닫는다."""
+        active_accounts = [a for a in self.accounts if a["username"] and a["password"]]
+        if not active_accounts:
+            msg = "설정된 도서관 계정이 없습니다. 애드온 구성에서 아이디/비밀번호를 입력하세요."
+            self.last_error = msg
+            _LOGGER.warning(msg)
+            return {"ok": False, "error": msg}
+
+        if self._sync_lock.locked():
+            return {"ok": False, "error": "이미 동기화가 진행 중입니다."}
+
+        async with self._sync_lock:
+            self.sync_in_progress = True
+            self.last_error = None
+            synced: list[str] = []
+            failed: list[str] = []
+
+            try:
+                for idx, acc in enumerate(active_accounts, start=1):
+                    name = acc["name"]
+                    self.sync_status_text = (
+                        f"[{idx}/{len(active_accounts)}] {name} 계정 조회 중..."
+                    )
+                    client = JglibClient(request_delay_seconds=self.request_delay_seconds)
+                    try:
+                        ok = await client.login(name, acc["username"], acc["password"])
+                        if not ok:
+                            err_msg = "로그인 실패 (아이디/비밀번호 확인 필요)"
+                            self.storage.update_account_data(name, [], [], error=err_msg)
+                            failed.append(f"{name}: {err_msg}")
+                            continue
+
+                        current_loans = await client.fetch_current_loans(name)
+                        known_ids = self.storage.known_history_ids(name)
+                        history_books = await client.fetch_loan_history(
+                            name,
+                            known_ids=known_ids,
+                            max_pages=self.history_max_pages,
+                            full_scan=full_history or (len(known_ids) == 0),
+                        )
+                        self.storage.update_account_data(name, current_loans, history_books)
+                        synced.append(name)
+                    except Exception as err:
+                        _LOGGER.error("[%s] 동기화 중 오류: %s", name, err)
+                        self.storage.update_account_data(name, [], [], error=str(err))
+                        failed.append(f"{name}: {err}")
+                    finally:
+                        # 계정별 조회 직후 외부 서버 연결 즉시 종료
+                        await client.close()
+
+                self.publish_mqtt()
+                if failed:
+                    self.last_error = "; ".join(failed)
+                return {"ok": len(synced) > 0, "synced": synced, "failed": failed}
+            finally:
+                self.sync_in_progress = False
+                self.sync_status_text = "대기 중"
+
+    async def scheduler_loop(self) -> None:
+        if self.sync_interval_minutes <= 0:
+            self.next_sync_kst = "수동 모드 (자동 동기화 꺼짐)"
+            _LOGGER.info("자동 동기화 비활성(sync_interval_minutes=0) — 수동 모드")
+            await self._stop_event.wait()
+            return
+
+        interval_sec = self.sync_interval_minutes * 60
+        while not self._stop_event.is_set():
+            next_dt = now_kst() + timedelta(seconds=interval_sec)
+            self.next_sync_kst = next_dt.strftime("%Y-%m-%d %H:%M:%S")
+            _LOGGER.info(
+                "다음 자동 동기화 예정: %s (%d분 후)",
+                self.next_sync_kst,
+                self.sync_interval_minutes,
+            )
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_sec)
+                break
+            except asyncio.TimeoutError:
+                await self.run_sync(full_history=False)
+
+    async def daily_dday_refresh_loop(self) -> None:
+        """매일 00:05 KST에 외부 접속 없이 D-Day 및 반납임박 MQTT 센서만 갱신한다."""
+        while not self._stop_event.is_set():
+            cur = now_kst()
+            tomorrow = (cur + timedelta(days=1)).replace(
+                hour=0, minute=5, second=0, microsecond=0
+            )
+            wait_sec = max(60.0, (tomorrow - cur).total_seconds())
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
+                break
+            except asyncio.TimeoutError:
+                _LOGGER.info("자정 D-Day 자동 갱신 — 캐시 기반 MQTT 재발행")
+                self.publish_mqtt()
+
+    async def start(self) -> None:
+        loop = asyncio.get_running_loop()
+        self.storage.load()
+
+        mqtt_host = str(self.options.get("mqtt_host") or "").strip()
+        mqtt_port = int(self.options.get("mqtt_port") or 1883)
+        mqtt_user = str(self.options.get("mqtt_username") or "").strip()
+        mqtt_pass = str(self.options.get("mqtt_password") or "")
+        mqtt_prefix = str(self.options.get("mqtt_topic_prefix") or DEFAULT_MQTT_TOPIC_PREFIX)
+
+        if not mqtt_host:
+            sup = await _discover_supervisor_mqtt()
+            mqtt_host = str(sup.get("host") or "core-mosquitto")
+            mqtt_port = int(sup.get("port") or 1883)
+            mqtt_user = mqtt_user or str(sup.get("username") or "")
+            mqtt_pass = mqtt_pass or str(sup.get("password") or "")
+
+        self.mqtt = MqttBridge(
+            host=mqtt_host,
+            port=mqtt_port,
+            username=mqtt_user,
+            password=mqtt_pass,
+            topic_prefix=mqtt_prefix,
+            loop=loop,
+            on_command=self.handle_mqtt_command,
+        )
+        self.mqtt.start(self.storage, self.accounts, self.due_soon_days)
+
+        # Ingress 웹 서버 시작 (access_log=None)
+        web_app = create_web_app(self)
+        runner = web.AppRunner(web_app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, host="0.0.0.0", port=8099)
+        await site.start()
+        _LOGGER.info("정관도서관 Ingress 웹 UI 시작됨 (포트 8099)")
+
+        # 캐시가 비어 있고 계정이 설정되어 있으면 최초 1회 동기화
+        has_creds = any(a["username"] and a["password"] for a in self.accounts)
+        if not self.storage.has_any_data() and has_creds:
+            _LOGGER.info("저장된 도서 데이터가 없어 최초 1회 동기화를 실행합니다.")
+            asyncio.create_task(self.run_sync(full_history=True))
+        else:
+            _LOGGER.info("기존 캐시 데이터를 즉시 사용합니다. 재시작 시 자동 외부 조회 생략.")
+
+        sched_task = asyncio.create_task(self.scheduler_loop())
+        dday_task = asyncio.create_task(self.daily_dday_refresh_loop())
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self._stop_event.set)
+            except NotImplementedError:
+                pass
+
+        await self._stop_event.wait()
+        sched_task.cancel()
+        dday_task.cancel()
+        if self.mqtt:
+            self.mqtt.stop()
+        await runner.cleanup()
+        _LOGGER.info("정관도서관 애드온 정상 종료")
+
+
+def main() -> None:
+    options = _load_options()
+    level_name = str(options.get("log_level", "info")).upper()
+    level = getattr(logging, level_name, logging.INFO)
+
+    log_handler = MemoryLogHandler(max_entries=300)
+    log_handler.setFormatter(logging.Formatter("%(message)s"))
+
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    logging.getLogger().addHandler(log_handler)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+
+    _LOGGER.info("정관도서관 대출관리 애드온 v%s 시작", ADDON_VERSION)
+    service = JglibAddonService(options, log_handler)
+    asyncio.run(service.start())
+
+
+if __name__ == "__main__":
+    main()
