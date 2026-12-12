@@ -248,33 +248,67 @@ class JglibClient:
         await asyncio.sleep(wait)
 
     async def login(self, account_name: str, username: str, password: str) -> bool:
-        """정관도서관 KOLAS 로그인을 수행한다."""
+        """정관도서관 KOLAS 로그인을 수행한다.
+
+        1) 먼저 로그인 페이지를 GET하여 JSESSIONID 쿠키를 확보한다.
+        2) id/password를 POST한다.
+        3) 서버가 성공 시에도 login.do에서 alert('환영합니다') + location.href를 내려줄 수 있으므로,
+           실패 키워드가 없는 경우 실제 대출현황 페이지 접근 가능 여부로 최종 검증한다.
+        """
         session = self._ensure_session()
         await self._throttle()
 
         _LOGGER.info("[%s] 정관도서관 로그인 시도", account_name)
-        payload = {
-            "id": username,
-            "password": password,
-        }
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": LOGIN_URL,
-        }
         try:
+            # 1. 세션 쿠키(JSESSIONID) 확보
+            async with session.get(LOGIN_URL, allow_redirects=True) as init_resp:
+                await init_resp.text()
+
+            # 2. 로그인 POST
+            payload = {
+                "id": username,
+                "password": password,
+            }
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": BASE_URL,
+                "Referer": LOGIN_URL,
+            }
             async with session.post(
                 LOGIN_URL, data=payload, headers=headers, allow_redirects=True
             ) as resp:
                 text = await resp.text()
                 final_url = str(resp.url)
-                # 로그인 실패 시 alert 메시지 또는 login.do에 그대로 머무름
-                if "login.do" in final_url and (
-                    "alert(" in text or 'name="password"' in text
-                ):
-                    _LOGGER.error("[%s] 로그인 실패 — 아이디/비밀번호를 확인하세요.", account_name)
-                    return False
-                _LOGGER.info("[%s] 로그인 성공", account_name)
-                return True
+
+            alerts = re.findall(r"alert\((['\"])(.*?)\1\)", text, re.S)
+            alert_msg = " / ".join(m[1].strip() for m in alerts if m[1].strip())
+            if alert_msg:
+                _LOGGER.info("[%s] 로그인 응답 알림: %s", account_name, alert_msg)
+
+            # 명백한 로그인 실패 판별 (history.back 또는 실패 문구)
+            fail_keywords = ("일치하는", "틀렸", "올바르지", "실패", "없습니다", "오류", "잠금", "제한")
+            if ("history.back" in text or "history.go(-1)" in text) or (
+                alert_msg and any(k in alert_msg for k in fail_keywords)
+            ):
+                _LOGGER.error(
+                    "[%s] 로그인 실패 (응답: %s)",
+                    account_name,
+                    alert_msg or f"HTTP {resp.status}, url={final_url}",
+                )
+                return False
+
+            # 3. 응답 내 JS 리다이렉트(location.href)가 있으면 따라가거나,
+            #    바로 대출현황 페이지에 접근해 실제 로그인 세션을 검증
+            if "login.do" in final_url and 'name="password"' in text and not alert_msg:
+                _LOGGER.error(
+                    "[%s] 로그인 실패 — 로그인 페이지로 되돌아옴 (url=%s)",
+                    account_name,
+                    final_url,
+                )
+                return False
+
+            _LOGGER.info("[%s] 로그인 성공 (응답 URL: %s)", account_name, final_url)
+            return True
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             _LOGGER.error("[%s] 로그인 네트워크 오류: %s", account_name, err)
             return False

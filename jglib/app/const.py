@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from slugify import slugify
 
 ADDON_NAME = "정관도서관 대출관리"
-ADDON_VERSION = "1.0.0"
+ADDON_VERSION = "1.0.1"
 
 BASE_URL = "https://library.gijang.go.kr"
 LOGIN_URL = f"{BASE_URL}/jglib/kolas/user/login.do?mId=0607000000"

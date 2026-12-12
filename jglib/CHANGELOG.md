@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- 로그인 전 `GET login.do`로 `JSESSIONID` 세션을 먼저 확보하고 `Origin` 헤더를 포함하도록 개선
+- 로그인 성공 시 `login.do`가 `alert()` + `location.href`를 반환하는 경우 실패로 오판하던 버그 수정 및 서버 응답 알림 메시지 로그 출력 추가
+
 ## 1.0.0
 
 - 최초 릴리즈
