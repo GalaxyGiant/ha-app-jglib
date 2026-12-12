@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -48,8 +49,9 @@ class JglibStorage:
         self.state_data: dict[str, Any] = {
             "version": 1,
             "read": {},  # book_id -> bool
-            "reborrow_list": [],  # [{id, account, title, memo, reborrowed, added_at}]
+            "reborrow_list": [],  # [{id, account, title, memo, reborrowed, added_at, ...card_fields}]
             "completed_series": {},  # series_name -> bool
+            "skipped_volumes": {},  # series_name -> [vol1, vol2, ...] (도서관 읽음/패스 처리)
             "book_meta": {},  # book_id -> {rating: int, favorite: bool, note: str, tags: list[str]}
         }
 
@@ -169,20 +171,113 @@ class JglibStorage:
                 return True
         return False
 
-    def add_reborrow_item(self, account: str, title: str, memo: str = "") -> dict[str, Any]:
+    def add_reborrow_item(
+        self,
+        account: str,
+        title: str,
+        memo: str = "",
+        book_info: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         clean_title = title.strip()
-        item_id = make_book_id(account, clean_title, now_kst_str())
-        item = {
+        info = book_info or {}
+        location = str(info.get("location") or "").strip()
+        call_number = str(info.get("call_number") or "").strip()
+
+        # 동일 도서 + 동일 소장처 + 동일 청구기호가 이미 있으면 업데이트 후 반환
+        items = self.state_data.setdefault("reborrow_list", [])
+        for existing in items:
+            if (
+                existing.get("title") == clean_title
+                and (existing.get("location") or "") == location
+                and (existing.get("call_number") or "") == call_number
+            ):
+                if memo.strip():
+                    existing["memo"] = memo.strip()
+                if info:
+                    for k in (
+                        "site_code",
+                        "site_name",
+                        "location",
+                        "room",
+                        "call_number",
+                        "cover_url",
+                        "author",
+                        "publisher",
+                        "pub_year",
+                        "status",
+                        "available",
+                    ):
+                        if k in info:
+                            existing[k] = info[k]
+                    existing["checked_at_kst"] = now_kst_str()
+                existing["reborrowed"] = False
+                self.save_state()
+                return existing
+
+        item_id = make_book_id(account, f"{clean_title}|{location}|{call_number}", now_kst_str())
+        item: dict[str, Any] = {
             "id": item_id,
             "account": account.strip() or "공통",
             "title": clean_title,
             "memo": memo.strip(),
             "reborrowed": False,
             "added_at": now_kst_str()[:10],
+            "site_code": str(info.get("site_code") or ""),
+            "site_name": str(info.get("site_name") or ""),
+            "location": location,
+            "room": str(info.get("room") or ""),
+            "call_number": call_number,
+            "cover_url": str(info.get("cover_url") or ""),
+            "author": str(info.get("author") or ""),
+            "publisher": str(info.get("publisher") or ""),
+            "pub_year": str(info.get("pub_year") or ""),
+            "status": str(info.get("status") or ""),
+            "available": info.get("available") if "available" in info else None,
+            "checked_at_kst": now_kst_str() if info else "",
         }
-        self.state_data.setdefault("reborrow_list", []).insert(0, item)
+        items.insert(0, item)
         self.save_state()
         return item
+
+    def update_reborrow_availability(
+        self,
+        item_id: str,
+        *,
+        status: str,
+        available: bool | None,
+        site_code: str | None = None,
+        site_name: str | None = None,
+        location: str | None = None,
+        room: str | None = None,
+        call_number: str | None = None,
+        cover_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        for item in self.state_data.setdefault("reborrow_list", []):
+            if item.get("id") == item_id:
+                item["status"] = status
+                item["available"] = available
+                item["checked_at_kst"] = now_kst_str()
+                if site_code:
+                    item["site_code"] = site_code
+                if site_name:
+                    item["site_name"] = site_name
+                if location and not item.get("location"):
+                    item["location"] = location
+                if room and not item.get("room"):
+                    item["room"] = room
+                if call_number and not item.get("call_number"):
+                    item["call_number"] = call_number
+                if cover_url and not item.get("cover_url"):
+                    item["cover_url"] = cover_url
+                self.save_state()
+                return item
+        return None
+
+    def get_reborrow_item(self, item_id: str) -> dict[str, Any] | None:
+        for item in self.state_data.get("reborrow_list", []):
+            if item.get("id") == item_id:
+                return item
+        return None
 
     def delete_reborrow_item(self, item_id: str) -> bool:
         items = self.state_data.setdefault("reborrow_list", [])
@@ -196,6 +291,78 @@ class JglibStorage:
     def set_series_completed(self, series_name: str, completed: bool) -> None:
         self.state_data.setdefault("completed_series", {})[series_name] = bool(completed)
         self.save_state()
+
+    def set_skipped_volume(self, series_name: str, volume: int, skipped: bool) -> list[int]:
+        """시리즈의 특정 권을 '도서관에서 읽음/패스' 처리하거나 해제한다."""
+        skip_map = self.state_data.setdefault("skipped_volumes", {})
+        cur = {int(v) for v in (skip_map.get(series_name) or []) if str(v).isdigit()}
+        if skipped:
+            cur.add(int(volume))
+        else:
+            cur.discard(int(volume))
+        result = sorted(cur)
+        if result:
+            skip_map[series_name] = result
+        else:
+            skip_map.pop(series_name, None)
+        self.save_state()
+        return result
+
+    def annotate_search_results(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """도서 검색 결과에 우리 가족의 대출중/이미 읽은 책 여부를 명확히 태깅한다."""
+        def _norm(s: str) -> str:
+            return re.sub(r"[\s.\-·:：,\(\)\[\]\"'!?]+", "", (s or "").lower())
+
+        current_by_title: dict[str, list[dict[str, Any]]] = {}
+        current_by_sv: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for b in self.library_data.get("current_loans", []):
+            nt = _norm(b.get("title", ""))
+            if nt:
+                current_by_title.setdefault(nt, []).append(b)
+            s, v = b.get("series"), b.get("volume")
+            if not s or v is None:
+                s, v = parse_series_and_volume(b.get("title", ""))
+            if s and v is not None:
+                current_by_sv.setdefault((_norm(s), int(v)), []).append(b)
+
+        hist_by_title: dict[str, list[dict[str, Any]]] = {}
+        hist_by_sv: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for b in self.library_data.get("history", {}).values():
+            nt = _norm(b.get("title", ""))
+            if nt:
+                hist_by_title.setdefault(nt, []).append(b)
+            s, v = b.get("series"), b.get("volume")
+            if not s or v is None:
+                s, v = parse_series_and_volume(b.get("title", ""))
+            if s and v is not None:
+                hist_by_sv.setdefault((_norm(s), int(v)), []).append(b)
+
+        enriched: list[dict[str, Any]] = []
+        for it in items:
+            row = dict(it)
+            nt = _norm(row.get("title", ""))
+            ps, pv = parse_series_and_volume(row.get("title", ""))
+            sv_key = (_norm(ps), int(pv)) if ps and pv is not None else None
+
+            cur_matches = list(current_by_title.get(nt, []))
+            if not cur_matches and sv_key:
+                cur_matches = list(current_by_sv.get(sv_key, []))
+
+            hist_matches = list(hist_by_title.get(nt, []))
+            if not hist_matches and sv_key:
+                hist_matches = list(hist_by_sv.get(sv_key, []))
+
+            all_matches = cur_matches + hist_matches
+            accounts = sorted({str(m.get("account") or "") for m in all_matches if m.get("account")})
+            last_date = max((str(m.get("loan_date") or "") for m in all_matches), default="")
+
+            row["is_currently_borrowed"] = len(cur_matches) > 0
+            row["already_read"] = len(all_matches) > 0
+            row["read_accounts"] = accounts
+            row["read_last_date"] = last_date
+            enriched.append(row)
+
+        return enriched
 
     def set_book_meta(
         self,
@@ -464,6 +631,7 @@ class JglibStorage:
             history_books=_apply_override(list(self.library_data.get("history", {}).values())),
             completed_series=self.state_data.get("completed_series", {}),
             imported_series=self.library_data.get("imported_series", []),
+            skipped_volumes=self.state_data.get("skipped_volumes", {}),
         )
         if kyobo_cache:
             for s in series_list:

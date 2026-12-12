@@ -345,8 +345,61 @@ class JglibAddonService:
     async def search_libraries(
         self, keyword: str, site_filter: str = "ALL"
     ) -> list[dict[str, Any]]:
-        """정관도서관 및 정관어린이도서관 소장·대출가능 여부를 검색한다."""
-        return await search_dual_libraries(keyword, site_filter=site_filter)
+        """정관도서관 및 정관어린이도서관 소장·대출가능 여부를 검색하고 이미 읽은 책 여부를 표시한다."""
+        raw = await search_dual_libraries(keyword, site_filter=site_filter)
+        return self.storage.annotate_search_results(raw)
+
+    async def refresh_reborrow_item(self, item_id: str) -> dict[str, Any] | None:
+        """빌릴 책 항목 1건의 실시간 대출가능 여부를 도서관에서 다시 조회해 인라인 갱신한다."""
+        item = self.storage.get_reborrow_item(item_id)
+        if not item:
+            return None
+        site_filter = item.get("site_code") or "ALL"
+        results = await search_dual_libraries(item.get("title", ""), site_filter=site_filter)
+        if not results and site_filter != "ALL":
+            results = await search_dual_libraries(item.get("title", ""), site_filter="ALL")
+
+        matched = None
+        target_call = (item.get("call_number") or "").strip()
+        target_loc = (item.get("location") or "").strip()
+        if target_call:
+            matched = next(
+                (
+                    r
+                    for r in results
+                    if (r.get("call_number") or "").strip() == target_call
+                    and (not target_loc or (r.get("location") or "").strip() == target_loc)
+                ),
+                None,
+            )
+        if not matched and target_loc:
+            matched = next(
+                (r for r in results if (r.get("location") or "").strip() == target_loc),
+                None,
+            )
+        if not matched and results:
+            matched = results[0]
+
+        if matched:
+            updated = self.storage.update_reborrow_availability(
+                item_id,
+                status=matched.get("status") or "확인 필요",
+                available=bool(matched.get("available")),
+                site_code=matched.get("site_code"),
+                site_name=matched.get("site_name"),
+                location=matched.get("location"),
+                room=matched.get("room"),
+                call_number=matched.get("call_number"),
+                cover_url=matched.get("cover_url"),
+            )
+            self.publish_mqtt()
+            return updated
+
+        return self.storage.update_reborrow_availability(
+            item_id,
+            status="소장 정보 없음",
+            available=False,
+        )
 
     async def scheduler_loop(self) -> None:
         if self.sync_interval_minutes <= 0:

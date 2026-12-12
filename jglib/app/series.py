@@ -89,9 +89,11 @@ def build_series_summary(
     history_books: list[dict[str, Any]],
     completed_series: dict[str, bool] | None = None,
     imported_series: list[dict[str, Any]] | None = None,
+    skipped_volumes: dict[str, list[int]] | None = None,
 ) -> list[dict[str, Any]]:
     """현재 대출중 + 대출이력(+ 선택적 수동 임포트 시리즈)을 통합해 시리즈별 현황을 생성한다."""
     completed_map = completed_series or {}
+    skipped_map = skipped_volumes or {}
     groups: dict[str, dict[str, Any]] = {}
 
     def _ensure_group(name: str) -> dict[str, Any]:
@@ -169,7 +171,12 @@ def build_series_summary(
         if not vols:
             continue
         max_vol = vols[-1]
-        missing = [v for v in range(1, max_vol) if v not in g["volumes"]]
+        raw_skipped = skipped_map.get(s_name) or []
+        skipped_set = {
+            int(v) for v in raw_skipped if isinstance(v, int) or str(v).isdigit()
+        }
+        covered = g["volumes"] | skipped_set
+        missing = [v for v in range(1, max_vol) if v not in covered]
         is_completed = bool(completed_map.get(s_name, False))
 
         if is_completed:
@@ -184,16 +191,20 @@ def build_series_summary(
 
         latest_date = g["latest_loan_date"]
         latest_month = latest_date[:7] if len(latest_date) >= 7 else latest_date
+        skipped_sorted = sorted(skipped_set)
 
         results.append(
             {
                 "series_name": s_name,
                 "total_read": len(vols),
+                "max_volume": max_vol,
                 "read_volumes": vols,
                 "current_volumes": sorted(g["current_volumes"]),
                 "missing_volumes": missing,
+                "skipped_volumes": skipped_sorted,
                 "read_range": format_volume_ranges(vols),
                 "missing_range": format_volume_ranges(missing) if missing else "",
+                "skipped_range": format_volume_ranges(skipped_sorted) if skipped_sorted else "",
                 "next_recommended": next_rec_num,
                 "next_recommended_text": next_rec_text,
                 "latest_loan_date": latest_date,

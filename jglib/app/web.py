@@ -20,7 +20,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>정관도서관 우리 가족 서재</title>
+<title>정관도서관 가족 서재</title>
 <style>
   :root {
     --bg: #f8f5ef;
@@ -154,6 +154,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .avail-badge.yes { background: var(--ok); color: #fff; }
   .avail-badge.no { background: var(--terra-soft); color: var(--terra); }
+  .search-card.already-read {
+    border: 2px solid var(--ok);
+    background: linear-gradient(180deg, var(--ok-soft) 0%, var(--card) 55%);
+  }
+  .search-card.currently-borrowed {
+    border: 2px solid var(--amber);
+    background: linear-gradient(180deg, var(--amber-soft) 0%, var(--card) 55%);
+  }
+  .read-history-banner {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 6px 10px; border-radius: 8px; margin-bottom: 9px;
+    font-size: 0.79rem; font-weight: 800;
+  }
+  .read-history-banner.read { background: var(--ok); color: #fff; }
+  .read-history-banner.borrowing { background: var(--amber); color: #fff; }
+  .vol-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .vol-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 999px; font-size: 0.74rem; font-weight: 700;
+    cursor: pointer; border: 1px solid var(--amber); background: var(--card); color: var(--amber);
+  }
+  .vol-chip:hover { background: var(--amber); color: #fff; }
+  .vol-chip.skipped {
+    border-color: var(--border); background: var(--card-2); color: var(--muted);
+    text-decoration: line-through;
+  }
+  .vol-chip.skipped:hover { border-color: var(--primary); color: var(--primary); text-decoration: none; }
 
   .loan-body { display: flex; gap: 12px; align-items: flex-start; }
   .loan-thumb {
@@ -390,7 +417,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <header class="top-header">
     <div class="brand">
-      <h1>📚 정관도서관 우리 가족 서재 <span class="pill" id="verPill">v1.2.0</span></h1>
+      <h1>📚 정관도서관 가족 서재 <span class="pill" id="verPill">v1.4.0</span></h1>
       <div class="brand-sub" id="updatedSub">데이터 기준일: 확인 중...</div>
     </div>
     <div class="header-actions">
@@ -406,9 +433,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <nav class="tabs">
     <button class="tab-btn active" data-tab="loans">📖 대출중</button>
     <button class="tab-btn" data-tab="search">🔍 도서 검색</button>
-    <button class="tab-btn" data-tab="library">🏛️ 우리 가족 서재</button>
+    <button class="tab-btn" data-tab="library">🏛️ 가족 서재</button>
     <button class="tab-btn" data-tab="series">🔎 다음 권 찾기</button>
-    <button class="tab-btn" data-tab="reborrow">🔁 다시 빌릴 책</button>
+    <button class="tab-btn" data-tab="reborrow">📌 빌릴 책</button>
     <button class="tab-btn" data-tab="sync">⚙️ 동기화 · 로그</button>
   </nav>
 
@@ -517,15 +544,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="cards-grid" id="seriesGrid"></div>
   </section>
 
-  <!-- 탭 4: 다시 빌릴 책 -->
+  <!-- 탭 4: 빌릴 책 -->
   <section class="tab-panel" id="tab-reborrow">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+      <div style="font-size:0.84rem; color:var(--muted);">
+        도서 검색에서 추가한 책의 소장 도서관·자료실·청구기호를 그대로 보관합니다. 도서관 방문 전 대출가능 여부만 바로 갱신하세요.
+      </div>
+      <button class="btn secondary sm" id="btnRefreshAllReborrow">🔄 전체 대출가능 갱신</button>
+    </div>
     <div class="form-row">
       <select id="rbAccount" style="min-width:95px;"></select>
-      <input type="text" id="rbTitle" placeholder="다시 빌릴 도서명 입력" style="flex:2; min-width:180px;" />
+      <input type="text" id="rbTitle" placeholder="직접 추가할 빌릴 도서명 입력" style="flex:2; min-width:180px;" />
       <input type="text" id="rbMemo" placeholder="메모 (예: 반납일 만료로 3장 남음)" style="flex:1.5; min-width:150px;" />
       <button class="btn" id="btnAddReborrow">+ 추가</button>
     </div>
-    <div id="reborrowList"></div>
+    <div class="cards-grid" id="reborrowList"></div>
   </section>
 
   <!-- 탭 5: 동기화 · 로그 -->
@@ -632,7 +665,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
       <div style="display:flex; gap:6px; flex-wrap:wrap;">
         <button class="btn secondary sm" id="mKyoboRefresh">🔄 교보 정보 재검색</button>
-        <button class="btn secondary sm" id="mAddReborrow">🔁 다시 빌릴 책</button>
+        <button class="btn secondary sm" id="mSearchBook">🔍 도서 검색</button>
       </div>
       <button class="btn" id="mSaveBtn">💾 저장</button>
     </div>
@@ -771,7 +804,7 @@ function renderSummary(d) {
       <div class="kpi-sub">가장 빠른 반납: ${s.nearest_due_date || "없음"}</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">우리 가족 서재 (누적)</div>
+      <div class="kpi-lbl">가족 서재 (누적)</div>
       <div class="kpi-val">${d.catalog?.total_books ?? s.history_total_count}권</div>
       <div class="kpi-sub">시리즈 ${s.series_count}종 · 표지 ${d.kyobo_cached_count || 0}권</div>
     </div>
@@ -781,7 +814,7 @@ function renderSummary(d) {
       <div class="kpi-sub">연체 ${s.overdue_count}권 포함</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">미독 재대출 필요</div>
+      <div class="kpi-lbl">빌릴 책</div>
       <div class="kpi-val ${s.reborrow_pending_count > 0 ? "warn" : ""}">${s.reborrow_pending_count}권</div>
       <div class="kpi-sub">전체 등록 ${s.reborrow_total_count}권</div>
     </div>
@@ -887,8 +920,8 @@ function renderLoans(d) {
           <input type="checkbox" class="read-chk" data-id="${esc(b.id)}" ${b.read ? "checked" : ""} />
           ${b.read ? "다 읽음 (반납 수거 가능)" : "다 읽음 표시"}
         </label>
-        <button class="btn secondary sm add-rb-btn" data-acc="${esc(b.account)}" data-title="${esc(b.title)}">
-          🔁 다시 빌릴 책
+        <button class="btn secondary sm add-rb-btn" data-acc="${esc(b.account)}" data-title="${esc(b.title)}" data-lib="${esc(b.library || '')}" data-cover="${esc(b.cover_url || '')}">
+          📌 빌릴 책에 추가
         </button>
       </div>
     </div>
@@ -911,9 +944,17 @@ function renderLoans(d) {
       await api("./api/reborrow", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ account: btn.dataset.acc, title: btn.dataset.title, memo: "미독 반납 예정" }),
+        body: JSON.stringify({
+          account: btn.dataset.acc,
+          title: btn.dataset.title,
+          memo: "미독 반납 예정",
+          book_info: {
+            location: btn.dataset.lib || "",
+            cover_url: btn.dataset.cover || "",
+          },
+        }),
       });
-      showToast("다시 빌릴 책 목록에 추가했습니다.");
+      showToast("빌릴 책 목록에 추가했습니다.");
       await loadData();
     });
   });
@@ -1025,7 +1066,7 @@ function renderLibrary(d) {
   const yr = document.getElementById("libYearFilter").value;
   const st = document.getElementById("libStatusFilter").value;
   const sort = document.getElementById("libSort").value;
-  const groupSeries = document.getElementById("chkGroupSeries").checked && !appState.activeSeries && !q;
+  const groupSeries = document.getElementById("chkGroupSeries").checked && !appState.activeSeries;
 
   // 시리즈 컬렉션 드릴다운 배너
   const banner = document.getElementById("activeSeriesBanner");
@@ -1271,31 +1312,68 @@ function renderReborrow(d) {
   const list = d.reborrow_list || [];
   const box = document.getElementById("reborrowList");
   if (list.length === 0) {
-    box.innerHTML = '<div class="empty">다시 빌릴 책(미독 반납) 목록이 비어 있습니다.</div>';
+    box.innerHTML = '<div class="empty" style="grid-column:1/-1;">빌릴 책 목록이 비어 있습니다. [🔍 도서 검색]에서 원하는 책을 추가해 보세요.</div>';
     return;
   }
-  box.innerHTML = list.map(it => `
-    <div class="reborrow-row ${it.reborrowed ? "done" : ""}">
-      <div style="flex:1;">
-        <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px; flex-wrap:wrap;">
+  box.innerHTML = list.map(it => {
+    const isChildLib = (it.site_code === "jgchildlib") || (it.location || "").includes("어린이");
+    const libName = it.location || it.site_name || "";
+    const hasAvail = it.available !== null && it.available !== undefined;
+    return `
+    <div class="card book-card ${it.reborrowed ? "is-read" : ""}">
+      <div class="card-top">
+        <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
           <span class="acc-badge" style="background:${getAccountColor(it.account)};">${esc(it.account)}</span>
-          <strong class="rb-title" style="font-size:0.98rem;">${esc(it.title)}</strong>
+          ${libName ? `<span class="lib-badge ${isChildLib ? "jgchildlib" : "jglib"}">${isChildLib ? "🧸" : "🏛️"} ${esc(libName)}</span>` : ""}
         </div>
-        ${it.memo ? `<div style="font-size:0.83rem; color:var(--muted); margin-bottom:6px;">📝 ${esc(it.memo)}</div>` : ""}
+        <div>
+          ${hasAvail
+            ? `<span class="avail-badge ${it.available ? "yes" : "no"}">${it.available ? "✅ " : "⏳ "}${esc(it.status || (it.available ? "대출가능" : "대출중"))}</span>`
+            : `<span class="pill">상태 미확인</span>`}
+        </div>
+      </div>
+      <div class="loan-body">
+        ${it.cover_url ? `<img class="loan-thumb" src="${esc(it.cover_url)}" loading="lazy" alt="표지" />` : ""}
+        <div style="flex:1; min-width:0;">
+          <div class="book-title">${esc(it.title)}</div>
+          <div class="book-meta" style="flex-direction:column; gap:3px;">
+            ${it.room ? `<span>📍 자료실: <strong>${esc(it.room)}</strong></span>` : ""}
+            ${it.call_number ? `<span>🔖 청구기호: <strong>${esc(it.call_number)}</strong></span>` : ""}
+            ${(it.author || it.publisher) ? `<span>✍️ ${esc([it.author, it.publisher, it.pub_year].filter(Boolean).join(" · "))}</span>` : ""}
+            ${it.memo ? `<span>📝 ${esc(it.memo)}</span>` : ""}
+            ${it.checked_at_kst ? `<span style="font-size:0.72rem; opacity:0.8;">확인: ${esc(it.checked_at_kst)}</span>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="card-foot">
         <label class="chk-label">
           <input type="checkbox" class="rb-chk" data-id="${esc(it.id)}" ${it.reborrowed ? "checked" : ""} />
-          재대출 완료
+          대출 완료
         </label>
-      </div>
-      <div style="display:flex; gap:6px; flex-direction:column; align-items:flex-end;">
-        <button class="btn secondary sm rb-search-btn" data-title="${esc(it.title)}">🔍 대출가능 확인</button>
-        <button class="btn danger sm rb-del" data-id="${esc(it.id)}">삭제</button>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="btn secondary sm rb-refresh-btn" data-id="${esc(it.id)}">🔄 대출가능 갱신</button>
+          <button class="btn danger sm rb-del" data-id="${esc(it.id)}">삭제</button>
+        </div>
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
-  box.querySelectorAll(".rb-search-btn").forEach(btn => {
-    btn.addEventListener("click", () => jumpToLibrarySearch(btn.dataset.title));
+  box.querySelectorAll(".rb-refresh-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "확인 중...";
+      try {
+        const res = await api(`./api/reborrow/${encodeURIComponent(btn.dataset.id)}/refresh`, { method: "POST" });
+        const st = res.item?.status || "갱신 완료";
+        showToast(`대출 상태 갱신: ${st}`);
+        await loadData();
+      } catch (e) {
+        showToast("갱신 실패: " + e.message);
+        btn.disabled = false;
+        btn.textContent = "🔄 대출가능 갱신";
+      }
+    });
   });
 
   box.querySelectorAll(".rb-chk").forEach(chk => {
@@ -1348,10 +1426,21 @@ function renderSeries(d) {
           </div>
           <div class="rec-box ${s.completed ? "done" : ""}">
             <strong>${s.completed ? "✅ 완독 완료" : "👉 추천 다음 권: " + esc(s.next_recommended_text)}</strong>
-            ${!s.completed && s.missing_range ? `<div>빠진 권: ${esc(s.missing_range)}</div>` : ""}
+            ${!s.completed && s.missing_volumes && s.missing_volumes.length ? `
+              <div style="font-size:0.78rem; margin-top:4px;">빠진 권 (도서관에서 읽었으면 눌러서 패스):</div>
+              <div class="vol-chips">
+                ${s.missing_volumes.slice(0, 15).map(v => `<button class="vol-chip skip-vol-btn" data-sname="${esc(s.series_name)}" data-vol="${v}" title="클릭하여 읽음/패스 처리">${v}권 패스 ✕</button>`).join("")}
+              </div>
+            ` : ""}
+            ${s.skipped_volumes && s.skipped_volumes.length ? `
+              <div style="font-size:0.75rem; color:var(--muted); margin-top:6px;">읽음·패스 처리됨 (클릭 시 취소):</div>
+              <div class="vol-chips">
+                ${s.skipped_volumes.map(v => `<button class="vol-chip skipped unskip-vol-btn" data-sname="${esc(s.series_name)}" data-vol="${v}" title="클릭하여 패스 취소">${v}권 ↺</button>`).join("")}
+              </div>
+            ` : ""}
           </div>
           <div class="book-meta">
-            <span>📖 ${esc(s.read_range)}</span>
+            <span>📖 ${esc(s.read_range)} (최고 ${s.max_volume || "-"}권 기준)</span>
             <span>🗓️ ${esc(s.latest_loan_month || "-")}</span>
           </div>
         </div>
@@ -1371,6 +1460,28 @@ function renderSeries(d) {
 
   grid.querySelectorAll(".search-next-btn").forEach(btn => {
     btn.addEventListener("click", () => jumpToLibrarySearch(btn.dataset.q));
+  });
+  grid.querySelectorAll(".skip-vol-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      await api("./api/series/skip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ series_name: btn.dataset.sname, volume: Number(btn.dataset.vol), skipped: true }),
+      });
+      showToast(`${btn.dataset.sname} ${btn.dataset.vol}권을 읽음/패스 처리했습니다.`);
+      await loadData();
+    });
+  });
+  grid.querySelectorAll(".unskip-vol-btn").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      await api("./api/series/skip", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ series_name: btn.dataset.sname, volume: Number(btn.dataset.vol), skipped: false }),
+      });
+      showToast(`${btn.dataset.sname} ${btn.dataset.vol}권 패스를 취소했습니다.`);
+      await loadData();
+    });
   });
 
   grid.querySelectorAll(".series-done-chk").forEach(chk => {
@@ -1560,19 +1671,32 @@ document.getElementById("kpQuery").addEventListener("keydown", async e => {
     if (kw) await runKyoboCandidateSearch(kw);
   }
 });
-document.getElementById("mAddReborrow").addEventListener("click", async () => {
+document.getElementById("mSearchBook").addEventListener("click", () => {
   if (!appState.modalBook) return;
-  await api("./api/reborrow", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      account: appState.modalBook.account,
-      title: appState.modalBook.title,
-      memo: document.getElementById("mNote").value.trim() || "서재에서 추가",
-    }),
-  });
-  showToast("다시 빌릴 책에 추가했습니다.");
-  await loadData();
+  const title = appState.modalBook.title;
+  document.getElementById("bookModal").classList.remove("open");
+  jumpToLibrarySearch(title);
+});
+
+document.getElementById("btnRefreshAllReborrow").addEventListener("click", async () => {
+  const pending = (appState.data?.reborrow_list || []).filter(it => !it.reborrowed);
+  if (pending.length === 0) return showToast("갱신할 빌릴 책이 없습니다.");
+  const btn = document.getElementById("btnRefreshAllReborrow");
+  btn.disabled = true;
+  btn.textContent = `갱신 중 (0/${pending.length})...`;
+  try {
+    for (let i = 0; i < pending.length; i++) {
+      btn.textContent = `갱신 중 (${i + 1}/${pending.length})...`;
+      await api(`./api/reborrow/${encodeURIComponent(pending[i].id)}/refresh`, { method: "POST" });
+    }
+    showToast(`${pending.length}권의 대출가능 여부를 모두 갱신했습니다.`);
+    await loadData();
+  } catch (e) {
+    showToast("일부 갱신 오류: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔄 전체 대출가능 갱신";
+  }
 });
 
 document.getElementById("btnAddReborrow").addEventListener("click", async () => {
@@ -1666,8 +1790,16 @@ function renderSearchResults() {
     grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">조건에 맞는 도서가 없습니다.</div>';
     return;
   }
-  grid.innerHTML = list.map((b, idx) => `
-    <div class="card">
+  grid.innerHTML = list.map((b, idx) => {
+    const readCls = b.is_currently_borrowed ? "currently-borrowed" : (b.already_read ? "already-read" : "");
+    const readBanner = b.is_currently_borrowed
+      ? `<div class="read-history-banner borrowing">📖 현재 대출중인 책 (${esc((b.read_accounts || []).join(", "))})</div>`
+      : (b.already_read
+        ? `<div class="read-history-banner read">✅ 이미 읽은 책 (${esc((b.read_accounts || []).join(", "))}${b.read_last_date ? " · " + esc(b.read_last_date) : ""})</div>`
+        : "");
+    return `
+    <div class="card search-card ${readCls}">
+      ${readBanner}
       <div class="card-top">
         <span class="lib-badge ${b.site_code}">${b.site_code === "jgchildlib" ? "🧸" : "🏛️"} ${esc(b.location || b.site_name)}</span>
         <span class="avail-badge ${b.available ? "yes" : "no"}">${b.available ? "✅ " : "⏳ "}${esc(b.status)}</span>
@@ -1685,10 +1817,11 @@ function renderSearchResults() {
       </div>
       <div class="card-foot">
         <span style="font-size:0.77rem; color:var(--muted);">${esc(b.site_name)}</span>
-        <button class="btn secondary sm sr-add-rb" data-idx="${idx}">🔁 빌릴 목록에 추가</button>
+        <button class="btn secondary sm sr-add-rb" data-idx="${idx}">📌 빌릴 책에 추가</button>
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   grid.querySelectorAll(".sr-add-rb").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -1700,10 +1833,11 @@ function renderSearchResults() {
         body: JSON.stringify({
           account: document.getElementById("rbAccount").value || "공통",
           title: b.title,
-          memo: `${b.location || b.site_name} ${b.room || ""} (${b.call_number || ""})`.trim(),
+          memo: "",
+          book_info: b,
         }),
       });
-      showToast("다시 빌릴 책 목록에 청구기호와 함께 추가했습니다!");
+      showToast("선택한 도서 카드를 [📌 빌릴 책]에 저장했습니다!");
       await loadData();
     });
   });
@@ -1838,9 +1972,27 @@ def create_web_app(service: JglibAddonService) -> web.Application:
             return web.json_response({"error": "도서명을 입력하세요."}, status=400)
         account = str(body.get("account") or "공통")
         memo = str(body.get("memo") or "")
-        item = service.storage.add_reborrow_item(account, title, memo)
+        book_info = body.get("book_info") if isinstance(body.get("book_info"), dict) else None
+        item = service.storage.add_reborrow_item(account, title, memo, book_info=book_info)
         service.publish_mqtt()
         return web.json_response({"ok": True, "item": item})
+
+    async def handle_refresh_reborrow(request: web.Request) -> web.Response:
+        item_id = request.match_info.get("item_id", "")
+        item = await service.refresh_reborrow_item(item_id)
+        if not item:
+            return web.json_response({"error": "항목을 찾을 수 없습니다."}, status=404)
+        return web.json_response({"ok": True, "item": item})
+
+    async def handle_series_skip(request: web.Request) -> web.Response:
+        body: dict[str, Any] = await request.json()
+        series_name = str(body.get("series_name") or "").strip()
+        volume = body.get("volume")
+        skipped = bool(body.get("skipped", True))
+        if not series_name or volume is None:
+            return web.json_response({"error": "시리즈명과 권수가 필요합니다."}, status=400)
+        result = service.storage.set_skipped_volume(series_name, int(volume), skipped)
+        return web.json_response({"ok": True, "skipped_volumes": result})
 
     async def handle_delete_reborrow(request: web.Request) -> web.Response:
         item_id = request.match_info.get("item_id", "")
@@ -1914,7 +2066,9 @@ def create_web_app(service: JglibAddonService) -> web.Application:
     app.router.add_post("/api/kyobo/search", handle_kyobo_search)
     app.router.add_post("/api/kyobo/select", handle_kyobo_select)
     app.router.add_post("/api/reborrow", handle_add_reborrow)
+    app.router.add_post("/api/reborrow/{item_id}/refresh", handle_refresh_reborrow)
     app.router.add_delete("/api/reborrow/{item_id}", handle_delete_reborrow)
+    app.router.add_post("/api/series/skip", handle_series_skip)
     app.router.add_post("/api/import", handle_import)
     app.router.add_post("/api/sync", handle_sync)
     app.router.add_post("/api/search", handle_search)
