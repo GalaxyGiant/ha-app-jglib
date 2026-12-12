@@ -10,12 +10,26 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from slugify import slugify
 
 ADDON_NAME = "정관도서관 대출관리"
-ADDON_VERSION = "1.2.1"
+ADDON_VERSION = "1.3.0"
 
 BASE_URL = "https://library.gijang.go.kr"
+LIBRARIES: list[dict[str, str]] = [
+    {"code": "jglib", "name": "정관도서관"},
+    {"code": "jgchildlib", "name": "정관어린이도서관"},
+]
 LOGIN_URL = f"{BASE_URL}/jglib/kolas/user/login.do?mId=0607000000"
 LOAN_STATUS_URL = f"{BASE_URL}/jglib/kolas/mylibrary/book/loan/status/list.do?mId=0606000000"
 LOAN_HISTORY_URL = f"{BASE_URL}/jglib/kolas/mylibrary/book/loan/list.do?mId=0602000000"
+
+
+def site_urls(site_code: str) -> dict[str, str]:
+    code = site_code.strip("/") or "jglib"
+    return {
+        "login": f"{BASE_URL}/{code}/kolas/user/login.do?mId=0607000000",
+        "loan_status": f"{BASE_URL}/{code}/kolas/mylibrary/book/loan/status/list.do?mId=0606000000",
+        "loan_history": f"{BASE_URL}/{code}/kolas/mylibrary/book/loan/list.do?mId=0602000000",
+        "search": f"{BASE_URL}/{code}/kolas/book/search.do?mId=0201000000",
+    }
 
 DEFAULT_SYNC_INTERVAL_MINUTES = 360
 DEFAULT_DUE_SOON_DAYS = 3

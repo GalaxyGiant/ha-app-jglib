@@ -129,8 +129,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: var(--card); border: 1px solid var(--border); border-radius: 14px;
     padding: 14px 16px; box-shadow: var(--shadow); transition: opacity 0.2s;
   }
-  .book-card.is-read { opacity: 0.52; }
-  .book-card.is-read .book-title { text-decoration: line-through; }
+  .book-card.is-read {
+    background: var(--ok-soft);
+    border-color: var(--ok);
+    border-left: 5px solid var(--ok);
+  }
+  .book-card.is-read .loan-thumb { filter: grayscale(65%); opacity: 0.7; }
+  .book-card.is-read .book-title { text-decoration: line-through; color: var(--muted); }
+  .read-done-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 9px; border-radius: 999px; font-size: 0.74rem; font-weight: 800;
+    background: var(--ok); color: #fff;
+  }
+  .lib-badge {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 800;
+    background: var(--card-2); color: var(--text); border: 1px solid var(--border);
+  }
+  .lib-badge.jglib { background: rgba(36, 92, 71, 0.14); color: var(--primary); border-color: transparent; }
+  .lib-badge.jgchildlib { background: rgba(194, 109, 31, 0.16); color: var(--amber); border-color: transparent; }
+  .avail-badge {
+    display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+    font-size: 0.76rem; font-weight: 800;
+  }
+  .avail-badge.yes { background: var(--ok); color: #fff; }
+  .avail-badge.no { background: var(--terra-soft); color: var(--terra); }
 
   .loan-body { display: flex; gap: 12px; align-items: flex-start; }
   .loan-thumb {
@@ -382,6 +405,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <nav class="tabs">
     <button class="tab-btn active" data-tab="loans">📖 대출중</button>
+    <button class="tab-btn" data-tab="search">🔍 도서 검색</button>
     <button class="tab-btn" data-tab="library">🏛️ 우리 가족 서재</button>
     <button class="tab-btn" data-tab="series">🔎 다음 권 찾기</button>
     <button class="tab-btn" data-tab="reborrow">🔁 다시 빌릴 책</button>
@@ -391,6 +415,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- 탭 1: 대출중 -->
   <section class="tab-panel active" id="tab-loans">
     <div class="filter-group">
+      <div class="filter-label">읽기 · 반납 준비 상태</div>
+      <div class="chips" id="readFilterChips"></div>
+    </div>
+    <div class="filter-group">
       <div class="filter-label">가족 계정</div>
       <div class="chips" id="accountChips"></div>
     </div>
@@ -399,6 +427,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="chips" id="dueChips"></div>
     </div>
     <div class="cards-grid" id="loansGrid"></div>
+  </section>
+
+  <!-- 탭 2: 정관 · 정관어린이도서관 대출가능 도서 검색 -->
+  <section class="tab-panel" id="tab-search">
+    <div class="card" style="margin-bottom:14px;">
+      <div class="plex-toolbar" style="margin-bottom:6px;">
+        <input type="text" id="bookSearchInput" placeholder="찾으실 도서명 입력 (예: 흔한남매 16, 두더지 미용실)" />
+        <select id="bookSearchSite">
+          <option value="ALL">정관 + 정관어린이 전체</option>
+          <option value="jglib">🏛️ 정관도서관만</option>
+          <option value="jgchildlib">🧸 정관어린이도서관만</option>
+        </select>
+        <label class="chk-label" style="font-size:0.82rem; background:var(--card-2); padding:6px 10px; border-radius:9px;">
+          <input type="checkbox" id="bookSearchAvailOnly" /> 대출가능만
+        </label>
+        <button class="btn" id="btnBookSearch">🔍 검색</button>
+      </div>
+      <div style="font-size:0.79rem; color:var(--muted);" id="bookSearchSummary">
+        정관도서관과 정관어린이도서관의 실시간 소장 위치, 자료실, 청구기호, 대출가능 여부를 한 번에 확인합니다.
+      </div>
+    </div>
+    <div class="cards-grid" id="bookSearchGrid">
+      <div class="empty" style="grid-column:1/-1;">검색할 책 제목을 입력하고 [🔍 검색]을 누르세요.</div>
+    </div>
   </section>
 
   <!-- 탭 2: 우리 가족 서재 (Plex 스타일) -->
@@ -590,6 +642,7 @@ const COVER_PALETTES = [
 
 const appState = {
   data: null,
+  readFilter: "ALL", // ALL | unread | read
   accFilter: "ALL",
   dueFilter: "ALL",
   seriesFilter: "remaining",
@@ -599,6 +652,7 @@ const appState = {
   modalBook: null,
   modalRating: 0,
   modalFav: false,
+  searchResults: [],
   pollTimer: null,
 };
 
@@ -728,6 +782,24 @@ function renderSummary(d) {
 }
 
 function renderLoanFilters(d) {
+  const unreadCnt = d.loans.filter(b => !b.read).length;
+  const readCnt = d.loans.filter(b => b.read).length;
+  const rfEl = document.getElementById("readFilterChips");
+  rfEl.innerHTML = [
+    ["ALL", `전체 (${d.loans.length})`],
+    ["unread", `📖 읽어야 할 책 (${unreadCnt})`],
+    ["read", `✅ 다 읽음 · 반납 준비 (${readCnt})`],
+  ].map(([k, lbl]) =>
+    `<button class="chip ${appState.readFilter === k ? "active" : ""}" data-rf="${k}">${lbl}</button>`
+  ).join("");
+  rfEl.querySelectorAll(".chip").forEach(btn => {
+    btn.addEventListener("click", () => {
+      appState.readFilter = btn.dataset.rf;
+      renderLoanFilters(appState.data);
+      renderLoans(appState.data);
+    });
+  });
+
   const names = ["ALL", ...new Set([...(d.accounts || []).map(a => a.name), ...d.loans.map(b => b.account)])];
   const accEl = document.getElementById("accountChips");
   accEl.innerHTML = names.map(n => {
@@ -767,19 +839,30 @@ function renderLoanFilters(d) {
 function renderLoans(d) {
   const grid = document.getElementById("loansGrid");
   const filtered = d.loans.filter(b => {
+    if (appState.readFilter === "unread" && b.read) return false;
+    if (appState.readFilter === "read" && !b.read) return false;
     if (appState.accFilter !== "ALL" && b.account !== appState.accFilter) return false;
     if (appState.dueFilter !== "ALL" && (b.due_date || "미정") !== appState.dueFilter) return false;
     return true;
   });
+  filtered.sort((a, b) => Number(a.read) - Number(b.read) || (a.d_day ?? 9999) - (b.d_day ?? 9999));
+
   if (filtered.length === 0) {
     grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">표시할 대출중인 도서가 없습니다.</div>';
     return;
   }
-  grid.innerHTML = filtered.map(b => `
+  grid.innerHTML = filtered.map(b => {
+    const isChildLib = (b.library || "").includes("어린이");
+    return `
     <div class="card book-card ${b.read ? "is-read" : ""}">
       <div class="card-top">
-        <span class="acc-badge" style="background:${getAccountColor(b.account)};">${esc(b.account)}</span>
-        ${renderDdayBadge(b.d_day)}
+        <div style="display:flex; gap:5px; align-items:center; flex-wrap:wrap;">
+          <span class="acc-badge" style="background:${getAccountColor(b.account)};">${esc(b.account)}</span>
+          <span class="lib-badge ${isChildLib ? "jgchildlib" : "jglib"}">${isChildLib ? "🧸" : "🏛️"} ${esc(b.library || "정관도서관")}</span>
+        </div>
+        <div style="display:flex; gap:5px; align-items:center;">
+          ${b.read ? '<span class="read-done-badge">✅ 반납 준비</span>' : renderDdayBadge(b.d_day)}
+        </div>
       </div>
       <div class="loan-body">
         ${b.cover_url ? `<img class="loan-thumb" src="${esc(b.cover_url)}" loading="lazy" alt="표지" />` : ""}
@@ -793,16 +876,17 @@ function renderLoans(d) {
         </div>
       </div>
       <div class="card-foot">
-        <label class="chk-label">
+        <label class="chk-label" style="${b.read ? "color:var(--ok);" : ""}">
           <input type="checkbox" class="read-chk" data-id="${esc(b.id)}" ${b.read ? "checked" : ""} />
-          다 읽음
+          ${b.read ? "다 읽음 (반납 수거 가능)" : "다 읽음 표시"}
         </label>
         <button class="btn secondary sm add-rb-btn" data-acc="${esc(b.account)}" data-title="${esc(b.title)}">
           🔁 다시 빌릴 책
         </button>
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   grid.querySelectorAll(".read-chk").forEach(chk => {
     chk.addEventListener("change", async () => {
@@ -1196,9 +1280,16 @@ function renderReborrow(d) {
           재대출 완료
         </label>
       </div>
-      <button class="btn danger sm rb-del" data-id="${esc(it.id)}">삭제</button>
+      <div style="display:flex; gap:6px; flex-direction:column; align-items:flex-end;">
+        <button class="btn secondary sm rb-search-btn" data-title="${esc(it.title)}">🔍 대출가능 확인</button>
+        <button class="btn danger sm rb-del" data-id="${esc(it.id)}">삭제</button>
+      </div>
     </div>
   `).join("");
+
+  box.querySelectorAll(".rb-search-btn").forEach(btn => {
+    btn.addEventListener("click", () => jumpToLibrarySearch(btn.dataset.title));
+  });
 
   box.querySelectorAll(".rb-chk").forEach(chk => {
     chk.addEventListener("change", async () => {
@@ -1259,7 +1350,10 @@ function renderSeries(d) {
         </div>
       </div>
       <div class="card-foot">
-        <button class="btn secondary sm open-series-btn" data-sname="${esc(s.series_name)}">🏛️ 서재에서 묶어보기</button>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="btn secondary sm open-series-btn" data-sname="${esc(s.series_name)}">🏛️ 서재 보기</button>
+          ${!s.completed && s.next_recommended ? `<button class="btn sm search-next-btn" data-q="${esc(s.series_name + ' ' + s.next_recommended)}">🔍 ${s.next_recommended}권 대출확인</button>` : ""}
+        </div>
         <label class="chk-label">
           <input type="checkbox" class="series-done-chk" data-name="${esc(s.series_name)}" ${s.completed ? "checked" : ""} />
           완독
@@ -1267,6 +1361,10 @@ function renderSeries(d) {
       </div>
     </div>
   `).join("");
+
+  grid.querySelectorAll(".search-next-btn").forEach(btn => {
+    btn.addEventListener("click", () => jumpToLibrarySearch(btn.dataset.q));
+  });
 
   grid.querySelectorAll(".series-done-chk").forEach(chk => {
     chk.addEventListener("change", async () => {
@@ -1508,6 +1606,95 @@ document.getElementById("btnExportJson").addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 
+async function runDualLibrarySearch() {
+  const kw = document.getElementById("bookSearchInput").value.trim();
+  const site = document.getElementById("bookSearchSite").value;
+  if (!kw) return showToast("검색할 도서명을 입력하세요.");
+  const grid = document.getElementById("bookSearchGrid");
+  const summary = document.getElementById("bookSearchSummary");
+  grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">정관도서관 · 정관어린이도서관 실시간 검색 중...</div>';
+  summary.textContent = `"${kw}" 검색 중...`;
+  try {
+    const res = await api("./api/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keyword: kw, site }),
+    });
+    appState.searchResults = res.items || [];
+    renderSearchResults();
+  } catch (e) {
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1; color:var(--terra);">검색 오류: ${esc(e.message)}</div>`;
+  }
+}
+
+function renderSearchResults() {
+  const availOnly = document.getElementById("bookSearchAvailOnly").checked;
+  const all = appState.searchResults || [];
+  const list = availOnly ? all.filter(x => x.available) : all;
+  const availCnt = all.filter(x => x.available).length;
+  document.getElementById("bookSearchSummary").textContent =
+    `총 ${all.length}건 검색됨 (✅ 대출가능 ${availCnt}건 · 표시 중 ${list.length}건)`;
+
+  const grid = document.getElementById("bookSearchGrid");
+  if (list.length === 0) {
+    grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">조건에 맞는 도서가 없습니다.</div>';
+    return;
+  }
+  grid.innerHTML = list.map((b, idx) => `
+    <div class="card">
+      <div class="card-top">
+        <span class="lib-badge ${b.site_code}">${b.site_code === "jgchildlib" ? "🧸" : "🏛️"} ${esc(b.location || b.site_name)}</span>
+        <span class="avail-badge ${b.available ? "yes" : "no"}">${b.available ? "✅ " : "⏳ "}${esc(b.status)}</span>
+      </div>
+      <div class="loan-body">
+        ${b.cover_url ? `<img class="loan-thumb" src="${esc(b.cover_url)}" loading="lazy" alt="표지" />` : ""}
+        <div style="flex:1; min-width:0;">
+          <div class="book-title">${esc(b.title)}</div>
+          <div class="book-meta" style="flex-direction:column; gap:3px;">
+            ${b.room ? `<span>📍 자료실: <strong>${esc(b.room)}</strong></span>` : ""}
+            ${b.call_number ? `<span>🔖 청구기호: <strong>${esc(b.call_number)}</strong></span>` : ""}
+            <span>✍️ ${esc([b.author, b.publisher, b.pub_year].filter(Boolean).join(" · "))}</span>
+          </div>
+        </div>
+      </div>
+      <div class="card-foot">
+        <span style="font-size:0.77rem; color:var(--muted);">${esc(b.site_name)}</span>
+        <button class="btn secondary sm sr-add-rb" data-idx="${idx}">🔁 빌릴 목록에 추가</button>
+      </div>
+    </div>
+  `).join("");
+
+  grid.querySelectorAll(".sr-add-rb").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const b = list[Number(btn.dataset.idx)];
+      if (!b) return;
+      await api("./api/reborrow", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          account: document.getElementById("rbAccount").value || "공통",
+          title: b.title,
+          memo: `${b.location || b.site_name} ${b.room || ""} (${b.call_number || ""})`.trim(),
+        }),
+      });
+      showToast("다시 빌릴 책 목록에 청구기호와 함께 추가했습니다!");
+      await loadData();
+    });
+  });
+}
+
+function jumpToLibrarySearch(keyword) {
+  document.querySelector('.tab-btn[data-tab="search"]').click();
+  document.getElementById("bookSearchInput").value = keyword;
+  runDualLibrarySearch();
+}
+
+document.getElementById("btnBookSearch").addEventListener("click", runDualLibrarySearch);
+document.getElementById("bookSearchInput").addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); runDualLibrarySearch(); }
+});
+document.getElementById("bookSearchAvailOnly").addEventListener("change", renderSearchResults);
+
 loadData();
 </script>
 </body>
@@ -1664,6 +1851,15 @@ def create_web_app(service: JglibAddonService) -> web.Application:
             }
         )
 
+    async def handle_search(request: web.Request) -> web.Response:
+        body: dict[str, Any] = await request.json()
+        keyword = str(body.get("keyword") or "").strip()
+        site = str(body.get("site") or "ALL")
+        if not keyword:
+            return web.json_response({"error": "검색어를 입력하세요."}, status=400)
+        items = await service.search_libraries(keyword, site_filter=site)
+        return web.json_response({"ok": True, "items": items})
+
     async def handle_logs(request: web.Request) -> web.Response:
         return web.json_response({"logs": service.log_handler.get_logs()})
 
@@ -1680,6 +1876,7 @@ def create_web_app(service: JglibAddonService) -> web.Application:
     app.router.add_delete("/api/reborrow/{item_id}", handle_delete_reborrow)
     app.router.add_post("/api/import", handle_import)
     app.router.add_post("/api/sync", handle_sync)
+    app.router.add_post("/api/search", handle_search)
     app.router.add_get("/api/logs", handle_logs)
 
     return app

@@ -15,7 +15,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
-from .client import JglibClient
+from .client import JglibClient, search_dual_libraries
 from .const import (
     ADDON_VERSION,
     DEFAULT_ACCOUNT_COLORS,
@@ -26,6 +26,7 @@ from .const import (
     DEFAULT_REQUEST_DELAY_SECONDS,
     DEFAULT_SYNC_INTERVAL_MINUTES,
     KST,
+    LIBRARIES,
     now_kst,
 )
 from .kyobo import KyoboCache, fetch_kyobo_book_info, search_kyobo_candidates
@@ -193,36 +194,59 @@ class JglibAddonService:
             try:
                 for idx, acc in enumerate(active_accounts, start=1):
                     name = acc["name"]
-                    self.sync_status_text = (
-                        f"[{idx}/{len(active_accounts)}] {name} 계정 조회 중..."
-                    )
-                    client = JglibClient(request_delay_seconds=self.request_delay_seconds)
-                    try:
-                        ok = await client.login(name, acc["username"], acc["password"])
-                        if not ok:
-                            err_msg = "로그인 실패 (아이디/비밀번호 확인 필요)"
-                            self.storage.update_account_data(name, [], [], error=err_msg)
-                            failed.append(f"{name}: {err_msg}")
-                            continue
+                    merged_loans: dict[str, dict[str, Any]] = {}
+                    merged_history: dict[str, dict[str, Any]] = {}
+                    acc_errors: list[str] = []
+                    any_site_ok = False
+                    known_ids = self.storage.known_history_ids(name)
 
-                        current_loans = await client.fetch_current_loans(name)
-                        known_ids = self.storage.known_history_ids(name)
-                        history_books = await client.fetch_loan_history(
-                            name,
-                            known_ids=known_ids,
-                            max_pages=self.history_max_pages,
-                            full_scan=full_history or (len(known_ids) == 0),
-                            start_year=self.history_start_year,
+                    for lib in LIBRARIES:
+                        site_code = lib["code"]
+                        site_name = lib["name"]
+                        self.sync_status_text = (
+                            f"[{idx}/{len(active_accounts)}] {name} · {site_name} 조회 중..."
                         )
-                        self.storage.update_account_data(name, current_loans, history_books)
+                        client = JglibClient(
+                            request_delay_seconds=self.request_delay_seconds,
+                            site_code=site_code,
+                        )
+                        try:
+                            ok = await client.login(name, acc["username"], acc["password"])
+                            if not ok:
+                                acc_errors.append(f"{site_name} 로그인 실패")
+                                continue
+
+                            any_site_ok = True
+                            loans = await client.fetch_current_loans(name)
+                            for b in loans:
+                                merged_loans[b["id"]] = b
+
+                            hist = await client.fetch_loan_history(
+                                name,
+                                known_ids=known_ids | set(merged_history.keys()),
+                                max_pages=self.history_max_pages,
+                                full_scan=full_history or (len(known_ids) == 0),
+                                start_year=self.history_start_year,
+                            )
+                            for b in hist:
+                                merged_history[b["id"]] = b
+                        except Exception as err:
+                            _LOGGER.error("[%s] %s 동기화 오류: %s", name, site_name, err)
+                            acc_errors.append(f"{site_name}: {err}")
+                        finally:
+                            await client.close()
+
+                    if any_site_ok:
+                        self.storage.update_account_data(
+                            name,
+                            list(merged_loans.values()),
+                            list(merged_history.values()),
+                        )
                         synced.append(name)
-                    except Exception as err:
-                        _LOGGER.error("[%s] 동기화 중 오류: %s", name, err)
-                        self.storage.update_account_data(name, [], [], error=str(err))
-                        failed.append(f"{name}: {err}")
-                    finally:
-                        # 계정별 조회 직후 외부 서버 연결 즉시 종료
-                        await client.close()
+                    else:
+                        err_msg = " / ".join(acc_errors) or "로그인 실패"
+                        self.storage.update_account_data(name, [], [], error=err_msg)
+                        failed.append(f"{name}: {err_msg}")
 
                 self.publish_mqtt()
                 if failed:
@@ -310,6 +334,12 @@ class JglibAddonService:
         selected["found"] = True
         self.kyobo_cache.put(title, selected)
         return selected
+
+    async def search_libraries(
+        self, keyword: str, site_filter: str = "ALL"
+    ) -> list[dict[str, Any]]:
+        """정관도서관 및 정관어린이도서관 소장·대출가능 여부를 검색한다."""
+        return await search_dual_libraries(keyword, site_filter=site_filter)
 
     async def scheduler_loop(self) -> None:
         if self.sync_interval_minutes <= 0:

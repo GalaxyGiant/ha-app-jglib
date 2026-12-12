@@ -21,6 +21,7 @@ from bs4 import BeautifulSoup
 
 from .const import (
     BASE_URL,
+    LIBRARIES,
     LOAN_HISTORY_URL,
     LOAN_STATUS_URL,
     LOGIN_URL,
@@ -28,6 +29,7 @@ from .const import (
     REQUEST_TIMEOUT_SECONDS,
     make_book_id,
     normalize_date_str,
+    site_urls,
 )
 from .series import parse_series_and_volume
 
@@ -76,7 +78,9 @@ def _find_col(headers: list[str], keywords: tuple[str, ...]) -> int | None:
     return None
 
 
-def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]:
+def parse_loan_status_html(
+    html: str, account_name: str, default_library: str = "정관도서관"
+) -> list[dict[str, Any]]:
     """대출현황(status/list.do) HTML을 파싱해 현재 대출 도서 리스트를 반환한다."""
     headers, rows = _extract_table_rows(html)
     if not rows:
@@ -127,7 +131,7 @@ def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]
             cells[col_status] if col_status is not None and col_status < len(cells) else "대출중"
         )
         library = (
-            cells[col_lib] if col_lib is not None and col_lib < len(cells) else "정관도서관"
+            cells[col_lib] if col_lib is not None and col_lib < len(cells) else default_library
         )
         series_name, volume = parse_series_and_volume(title)
 
@@ -143,7 +147,7 @@ def parse_loan_status_html(html: str, account_name: str) -> list[dict[str, Any]]
                 "loan_date": loan_date,
                 "due_date": due_date,
                 "status": status or "대출중",
-                "library": library or "정관도서관",
+                "library": library or default_library,
             }
         )
 
@@ -295,11 +299,127 @@ def parse_loan_history_html(
     return books, max_page, page_param, date_filter
 
 
-class JglibClient:
-    """정관도서관 단일 계정 조회용 비동기 HTTP 클라이언트."""
+def parse_book_search_html(html: str, site_code: str, site_name: str) -> list[dict[str, Any]]:
+    """정관도서관/정관어린이도서관 search.do HTML에서 도서 목록과 대출가능 여부를 파싱한다."""
+    soup = BeautifulSoup(html, "html.parser")
+    results: list[dict[str, Any]] = []
 
-    def __init__(self, request_delay_seconds: int = 3) -> None:
+    for box in soup.select(".book_info_w"):
+        title_el = box.select_one(".tit a, .tit")
+        title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True)).strip() if title_el else ""
+        if not title:
+            continue
+
+        img_el = box.select_one("img.book_image, .book_img img")
+        cover_url = ""
+        if img_el and img_el.get("src"):
+            src = str(img_el.get("src")).strip()
+            if src and "noimage" not in src.lower() and "no_img" not in src.lower():
+                cover_url = src if src.startswith("http") else urljoin(BASE_URL, src)
+
+        meta: dict[str, str] = {}
+        for dl in box.select("dl"):
+            dt = dl.select_one("dt")
+            dd = dl.select_one("dd")
+            if dt and dd:
+                k = re.sub(r"\s+", "", dt.get_text(strip=True))
+                v = re.sub(r"\s+", " ", dd.get_text(" ", strip=True)).strip()
+                meta[k] = v
+
+        status_text = meta.get("대출상태", "")
+        available = ("대출가능" in status_text or "비치중" in status_text) and (
+            "대출불가" not in status_text and "대출중" not in status_text
+        )
+        location = meta.get("소장처") or site_name
+        room = meta.get("자료실", "")
+        call_number = meta.get("청구기호", "")
+
+        results.append(
+            {
+                "site_code": site_code,
+                "site_name": site_name,
+                "title": title,
+                "cover_url": cover_url,
+                "author": meta.get("저자", ""),
+                "publisher": meta.get("출판사", ""),
+                "pub_year": meta.get("발행년도", ""),
+                "location": location,
+                "room": room,
+                "call_number": call_number,
+                "status": status_text or "확인 필요",
+                "available": available,
+            }
+        )
+
+    return results
+
+
+async def search_dual_libraries(
+    keyword: str, site_filter: str = "ALL"
+) -> list[dict[str, Any]]:
+    """정관도서관(jglib)과 정관어린이도서관(jgchildlib)의 도서 소장·대출가능 여부를 동시 검색한다."""
+    q = re.sub(r"\s+", " ", (keyword or "").strip())
+    if not q:
+        return []
+
+    targets = [
+        lib for lib in LIBRARIES if site_filter == "ALL" or lib["code"] == site_filter
+    ]
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ko-KR,ko;q=0.9",
+    }
+
+    async def _query_one(
+        session: aiohttp.ClientSession, code: str, name: str
+    ) -> list[dict[str, Any]]:
+        url = site_urls(code)["search"]
+        try:
+            async with session.get(url, params={"search_txt": q}, headers=headers) as resp:
+                if resp.status != 200:
+                    return []
+                html = await resp.text()
+            return parse_book_search_html(html, code, name)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.warning("[%s] 도서 검색 오류 (%s): %s", name, q, err)
+            return []
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        batches = await asyncio.gather(
+            *[_query_one(session, t["code"], t["name"]) for t in targets]
+        )
+
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for batch in batches:
+        for item in batch:
+            key = (item["location"], item["call_number"], item["title"])
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+
+    merged.sort(key=lambda x: (not x["available"], x["site_name"], x["title"]))
+    return merged
+
+
+class JglibClient:
+    """정관도서관·정관어린이도서관 단일 계정 조회용 비동기 HTTP 클라이언트."""
+
+    def __init__(
+        self, request_delay_seconds: int = 3, site_code: str = "jglib"
+    ) -> None:
         self._delay = max(1, int(request_delay_seconds))
+        self._site_code = site_code
+        self._site_name = next(
+            (l["name"] for l in LIBRARIES if l["code"] == site_code), "정관도서관"
+        )
+        self._urls = site_urls(site_code)
         self._session: aiohttp.ClientSession | None = None
         self._has_requested = False
 
@@ -337,10 +457,10 @@ class JglibClient:
         session = self._ensure_session()
         await self._throttle()
 
-        _LOGGER.info("[%s] 정관도서관 로그인 시도", account_name)
+        _LOGGER.info("[%s] %s 로그인 시도", account_name, self._site_name)
         try:
             # 1. 세션 쿠키(JSESSIONID) 확보
-            async with session.get(LOGIN_URL, allow_redirects=True) as init_resp:
+            async with session.get(self._urls["login"], allow_redirects=True) as init_resp:
                 await init_resp.text()
 
             # 2. 로그인 POST
@@ -351,10 +471,10 @@ class JglibClient:
             headers = {
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Origin": BASE_URL,
-                "Referer": LOGIN_URL,
+                "Referer": self._urls["login"],
             }
             async with session.post(
-                LOGIN_URL, data=payload, headers=headers, allow_redirects=True
+                self._urls["login"], data=payload, headers=headers, allow_redirects=True
             ) as resp:
                 text = await resp.text()
                 final_url = str(resp.url)
@@ -397,14 +517,14 @@ class JglibClient:
         session = self._ensure_session()
         await self._throttle()
 
-        _LOGGER.info("[%s] 대출현황 조회 요청", account_name)
-        async with session.get(LOAN_STATUS_URL, allow_redirects=True) as resp:
+        _LOGGER.info("[%s] %s 대출현황 조회 요청", account_name, self._site_name)
+        async with session.get(self._urls["loan_status"], allow_redirects=True) as resp:
             html = await resp.text()
             if "login.do" in str(resp.url) and 'name="password"' in html:
                 raise RuntimeError(f"[{account_name}] 세션이 만료되었거나 로그인되지 않았습니다.")
 
-        books = parse_loan_status_html(html, account_name)
-        _LOGGER.info("[%s] 현재 대출중 %d권 확인", account_name, len(books))
+        books = parse_loan_status_html(html, account_name, default_library=self._site_name)
+        _LOGGER.info("[%s] %s 현재 대출중 %d권 확인", account_name, self._site_name, len(books))
         return books
 
     async def _fetch_history_pages(
@@ -434,9 +554,9 @@ class JglibClient:
             if page > 1 or extra_params:
                 params[page_param] = str(page)
 
-            _LOGGER.info("[%s] %s대출이력 %d페이지 조회", account_name, prefix, page)
+            _LOGGER.info("[%s] %s %s대출이력 %d페이지 조회", account_name, self._site_name, prefix, page)
             async with session.get(
-                LOAN_HISTORY_URL, params=params or None, allow_redirects=True
+                self._urls["loan_history"], params=params or None, allow_redirects=True
             ) as resp:
                 html = await resp.text()
                 if "login.do" in str(resp.url) and 'name="password"' in html:
