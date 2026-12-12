@@ -1,5 +1,5 @@
 name: "정관도서관 대출관리"
-version: "1.3.0"
+version: "1.3.1"
 slug: "jglib"
 description: "부산 정관도서관 가족 계정 통합 도서 대출 현황, 시리즈 관리, 반납 알림 및 MQTT 연동 애드온"
 arch:

@@ -173,7 +173,12 @@ class JglibAddonService:
         else:
             _LOGGER.warning("알 수 없는 MQTT 명령: %s", command)
 
-    async def run_sync(self, full_history: bool = False) -> dict[str, Any]:
+    async def run_sync(
+        self,
+        full_history: bool = False,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
         """등록된 모든 가족 계정을 순차 조회하고 완료 즉시 세션을 닫는다."""
         active_accounts = [a for a in self.accounts if a["username"] and a["password"]]
         if not active_accounts:
@@ -227,6 +232,8 @@ class JglibAddonService:
                                 max_pages=self.history_max_pages,
                                 full_scan=full_history or (len(known_ids) == 0),
                                 start_year=self.history_start_year,
+                                start_date=start_date,
+                                end_date=end_date,
                             )
                             for b in hist:
                                 merged_history[b["id"]] = b

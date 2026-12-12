@@ -624,18 +624,54 @@ class JglibClient:
         self,
         account_name: str,
         known_ids: set[str],
-        max_pages: int = 30,
+        max_pages: int = 100,
         full_scan: bool = False,
         start_year: int = 2020,
+        start_date: str | None = None,
+        end_date: str | None = None,
     ) -> list[dict[str, Any]]:
         """대출이력을 조회한다.
 
-        full_scan=True일 때 조회기간 필터가 감지되면 올해부터 start_year까지
-        연도별로 순차 수집해 2026년 이전 과거 연도 이력도 모두 가져온다.
+        - start_date & end_date가 지정되면 해당 기간만 전체 페이지를 수집한다.
+        - 지정되지 않고 full_scan=True이면 올해부터 start_year까지 연도별로 순차 수집한다.
         """
         from .const import today_kst
 
         seen_ids: set[str] = set()
+
+        # 지정 기간 수집 모드 (YYYY-MM-DD ~ YYYY-MM-DD)
+        if start_date and end_date:
+            session = self._ensure_session()
+            await self._throttle()
+            async with session.get(self._urls["loan_history"], allow_redirects=True) as resp:
+                init_html = await resp.text()
+                if "login.do" in str(resp.url) and 'name="password"' in init_html:
+                    raise RuntimeError(f"[{account_name}] 대출이력 조회 중 로그인 풀림")
+            _, _, _, date_filter = parse_loan_history_html(init_html, account_name)
+            sep = date_filter["sep"] if date_filter else "-"
+            s_name = date_filter["start_name"] if date_filter else "startdate"
+            e_name = date_filter["end_name"] if date_filter else "enddate"
+            fmt_s = start_date.replace("-", sep)
+            fmt_e = end_date.replace("-", sep)
+            range_books, _ = await self._fetch_history_pages(
+                account_name,
+                known_ids=known_ids,
+                seen_ids=seen_ids,
+                max_pages=max_pages,
+                full_scan=True,
+                extra_params={s_name: fmt_s, e_name: fmt_e},
+                label=f"{start_date}~{end_date}",
+            )
+            _LOGGER.info(
+                "[%s] %s 지정 기간(%s~%s) 대출이력 총 %d건 수집 완료",
+                account_name,
+                self._site_name,
+                start_date,
+                end_date,
+                len(range_books),
+            )
+            return range_books
+
         all_books, date_filter = await self._fetch_history_pages(
             account_name,
             known_ids=known_ids,
@@ -677,7 +713,7 @@ class JglibClient:
                             )
                             break
 
-        _LOGGER.info("[%s] 대출이력 총 %d건 수집 완료", account_name, len(all_books))
+        _LOGGER.info("[%s] %s 대출이력 총 %d건 수집 완료", account_name, self._site_name, len(all_books))
         return all_books
 
     async def close(self) -> None:

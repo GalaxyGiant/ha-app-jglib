@@ -338,7 +338,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button.btn.sm { padding: 5px 10px; font-size: 0.78rem; }
   button.btn.danger { background: var(--terra-soft); color: var(--terra); }
 
-  input[type="text"], input[type="number"], select, textarea {
+  input[type="text"], input[type="number"], input[type="date"], select, textarea {
     background: var(--card); color: var(--text); border: 1px solid var(--border);
     border-radius: 9px; padding: 8px 10px; font-size: 0.87rem; font-family: inherit;
   }
@@ -532,11 +532,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section class="tab-panel" id="tab-sync">
     <div class="card" style="margin-bottom:14px;">
       <h2 style="margin:0 0 10px; font-size:1rem;">동기화 · 교보문고 표지 수집</h2>
-      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
         <button class="btn" id="btnSyncNow">지금 동기화 (대출중 + 신규 이력)</button>
         <button class="btn secondary" id="btnSyncFull">📚 전체 연도 대출이력 수집</button>
         <button class="btn secondary" id="btnKyoboEnrich">🖼️ 교보문고 표지·도서정보 채우기</button>
         <button class="btn secondary" id="btnExportJson">JSON 백업</button>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 12px; background:var(--card-2); border-radius:10px; margin-bottom:12px;">
+        <strong style="font-size:0.84rem;">📅 기간 지정 대출이력 수집:</strong>
+        <input type="date" id="syncStartDate" />
+        <span style="color:var(--muted);">~</span>
+        <input type="date" id="syncEndDate" />
+        <button class="btn sm" id="btnSyncRange">지정 기간 수집</button>
       </div>
       <div class="cards-grid" id="accountStatusGrid"></div>
     </div>
@@ -721,7 +728,7 @@ async function loadData() {
       kEl.style.display = "none";
     }
 
-    ["btnSyncTop", "btnSyncNow", "btnSyncFull"].forEach(id => {
+    ["btnSyncTop", "btnSyncNow", "btnSyncFull", "btnSyncRange"].forEach(id => {
       const b = document.getElementById(id);
       if (b) b.disabled = d.sync_in_progress;
     });
@@ -1419,12 +1426,17 @@ async function loadLogs() {
   } catch (e) { console.error(e); }
 }
 
-async function triggerSync(fullHistory) {
+async function triggerSync(fullHistory, startDate = null, endDate = null) {
   try {
+    const payload = { full_history: fullHistory };
+    if (startDate && endDate) {
+      payload.start_date = startDate;
+      payload.end_date = endDate;
+    }
     const res = await api("./api/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ full_history: fullHistory }),
+      body: JSON.stringify(payload),
     });
     showToast(res.message || "동기화를 시작했습니다.");
     await loadData();
@@ -1445,6 +1457,20 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
 document.getElementById("btnSyncTop").addEventListener("click", () => triggerSync(false));
 document.getElementById("btnSyncNow").addEventListener("click", () => triggerSync(false));
 document.getElementById("btnSyncFull").addEventListener("click", () => triggerSync(true));
+document.getElementById("btnSyncRange").addEventListener("click", () => {
+  const s = document.getElementById("syncStartDate").value;
+  const e = document.getElementById("syncEndDate").value;
+  if (!s || !e) return showToast("시작일자와 종료일자를 모두 선택하세요.");
+  if (s > e) return showToast("시작일자가 종료일자보다 늦을 수 없습니다.");
+  triggerSync(true, s, e);
+});
+(() => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const today = now.toISOString().slice(0, 10);
+  document.getElementById("syncStartDate").value = `${y}-01-01`;
+  document.getElementById("syncEndDate").value = today;
+})();
 document.getElementById("btnRefreshLogs").addEventListener("click", loadLogs);
 
 document.getElementById("btnKyoboEnrich").addEventListener("click", async () => {
@@ -1841,15 +1867,30 @@ def create_web_app(service: JglibAddonService) -> web.Application:
         except Exception:
             body = {}
         full_history = bool(body.get("full_history", False))
-        asyncio.create_task(service.run_sync(full_history=full_history))
-        return web.json_response(
-            {
-                "ok": True,
-                "message": "전체 연도 대출이력 수집을 시작했습니다."
-                if full_history
-                else "정관도서관 동기화를 시작했습니다.",
-            }
+        start_date = str(body.get("start_date") or "").strip() or None
+        end_date = str(body.get("end_date") or "").strip() or None
+        if (start_date and not end_date) or (end_date and not start_date):
+            return web.json_response({"error": "시작일자와 종료일자를 모두 입력하세요."}, status=400)
+        if start_date and end_date and start_date > end_date:
+            return web.json_response({"error": "시작일자가 종료일자보다 늦을 수 없습니다."}, status=400)
+
+        asyncio.create_task(
+            service.run_sync(
+                full_history=full_history,
+                start_date=start_date,
+                end_date=end_date,
+            )
         )
+        msg = (
+            f"{start_date} ~ {end_date} 기간 대출이력 수집을 시작했습니다."
+            if start_date and end_date
+            else (
+                "전체 연도 대출이력 수집을 시작했습니다."
+                if full_history
+                else "정관도서관 동기화를 시작했습니다."
+            )
+        )
+        return web.json_response({"ok": True, "message": msg})
 
     async def handle_search(request: web.Request) -> web.Response:
         body: dict[str, Any] = await request.json()
