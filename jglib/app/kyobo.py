@@ -61,14 +61,8 @@ def _build_search_queries(title: str, author: str = "") -> list[str]:
     return queries[:3]
 
 
-def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
-    """교보문고 검색 결과 HTML의 첫 번째 도서(prod_item)에서 상세 정보를 추출한다."""
-    soup = BeautifulSoup(html, "html.parser")
-    item = soup.select_one("li.prod_item")
-    if not item:
-        return None
-
-    # ISBN / Barcode ID (cover URL 생성에 사용)
+def _parse_prod_item(item: Any) -> dict[str, Any] | None:
+    """교보문고 검색 결과의 단일 li.prod_item 요소에서 도서 메타데이터를 추출한다."""
     bid = ""
     pid = ""
     bid_el = item.select_one("[data-kbbfn-bid]")
@@ -89,14 +83,12 @@ def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
 
     cover_url = KYOBO_COVER_FMT.format(bid=bid) if bid else ""
 
-    # 도서명
     title_el = item.select_one("a.prod_info span[id^='cmdtName_'], .prod_name_group a.prod_info")
     kyobo_title = ""
     if title_el:
         kyobo_title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True)).strip()
         kyobo_title = re.sub(r"^\[[^\]]+\]\s*", "", kyobo_title).strip()
 
-    # 부제 / 시리즈 정보 / 제본
     desc_texts = [
         re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
         for el in item.select(".prod_desc_info .prod_desc, .prod_desc")
@@ -110,7 +102,6 @@ def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
         elif not subtitle and not any(k in t for k in ("양장본", "반양장", "HardCover", "Paperback")):
             subtitle = t
 
-    # 저자 / 그림 / 번역
     author_el = item.select_one(".prod_author_info .prod_author_group, .prod_author_info")
     authors = ""
     if author_el:
@@ -118,7 +109,6 @@ def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
         raw_auth = re.sub(r"(더보기|닫기|저자 모두보기|외)\s*", "", raw_auth).strip()
         authors = re.sub(r"\s*\|\s*", " · ", raw_auth).strip(" ·|")
 
-    # 출판사 · 출간일
     pub_el = item.select_one(".prod_publish")
     publisher = ""
     publish_date = ""
@@ -130,7 +120,6 @@ def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
         if len(parts) >= 2:
             publish_date = parts[1]
 
-    # 가격
     sale_price = ""
     orig_price = ""
     price_el = item.select_one(".prod_price .price .val")
@@ -140,7 +129,6 @@ def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
     if orig_el:
         orig_price = re.sub(r"[^\d,]", "", orig_el.get_text(strip=True))
 
-    # 평점 / 리뷰수 / 감성
     rating_el = item.select_one(".review_klover_text")
     review_cnt_el = item.select_one(".review_desc")
     emotion_el = item.select_one(".review_quotes_text")
@@ -148,7 +136,6 @@ def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
     review_count = review_cnt_el.get_text(strip=True) if review_cnt_el else ""
     emotion = emotion_el.get_text(strip=True) if emotion_el else ""
 
-    # 해시태그 (#예술, #유아그림책 등)
     tags: list[str] = []
     for tag_el in item.select(".tag_wrap .tag, .prod_tag_group .tag, a.tag"):
         t = re.sub(r"\s+", "", tag_el.get_text(strip=True))
@@ -178,6 +165,25 @@ def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
         "kyobo_tags": tags[:10],
         "fetched_at_kst": now_kst_str(),
     }
+
+
+def parse_kyobo_search_list(html: str, limit: int = 10) -> list[dict[str, Any]]:
+    """교보문고 검색 결과 HTML에서 상위 N개 도서 후보 리스트를 추출한다."""
+    soup = BeautifulSoup(html, "html.parser")
+    results: list[dict[str, Any]] = []
+    for item in soup.select("li.prod_item"):
+        parsed = _parse_prod_item(item)
+        if parsed:
+            results.append(parsed)
+            if len(results) >= limit:
+                break
+    return results
+
+
+def parse_kyobo_search_html(html: str) -> dict[str, Any] | None:
+    """교보문고 검색 결과 HTML의 첫 번째 도서(prod_item)에서 상세 정보를 추출한다."""
+    items = parse_kyobo_search_list(html, limit=1)
+    return items[0] if items else None
 
 
 def extract_series_from_kyobo_info(series_info: str) -> tuple[str | None, int | None]:
@@ -265,3 +271,33 @@ async def fetch_kyobo_book_info(
             _LOGGER.debug("교보문고 검색 오류 (%s): %s", q, err)
 
     return {"found": False, "fetched_at_kst": now_kst_str()}
+
+
+async def search_kyobo_candidates(
+    session: aiohttp.ClientSession,
+    keyword: str,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """사용자가 직접 선택할 수 있도록 교보문고 검색 후보 리스트를 반환한다."""
+    q = re.sub(r"\s+", " ", (keyword or "").strip())
+    if not q:
+        return []
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ko-KR,ko;q=0.9",
+        "Referer": "https://search.kyobobook.co.kr/",
+    }
+    url = f"{KYOBO_SEARCH_URL}?keyword={quote(q)}&gbCode=TOT&target=total"
+    try:
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                return []
+            html = await resp.text()
+        return parse_kyobo_search_list(html, limit=limit)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+        _LOGGER.debug("교보문고 후보 검색 오류 (%s): %s", q, err)
+        return []

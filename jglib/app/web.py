@@ -286,6 +286,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: var(--card); border: 1px solid var(--border); color: var(--muted);
     padding: 2px 8px; border-radius: 999px; font-size: 0.73rem;
   }
+  .kyobo-picker {
+    background: var(--card-2); border: 1px solid var(--primary); border-radius: 12px;
+    padding: 12px; margin-bottom: 12px; display: none;
+  }
+  .kyobo-picker.open { display: block; }
+  .kp-list { max-height: 290px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .kp-item {
+    display: flex; gap: 10px; align-items: center; background: var(--card);
+    border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+  }
+  .kp-thumb {
+    width: 44px; height: 62px; border-radius: 6px; object-fit: cover; flex-shrink: 0;
+    background: var(--card-2); border: 1px solid var(--border);
+  }
   .star-picker { display: inline-flex; gap: 4px; font-size: 1.5rem; cursor: pointer; }
   .star-picker span { color: var(--border); }
   .star-picker span.on { color: #eab308; }
@@ -509,6 +523,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <!-- 교보문고 상세 정보 박스 -->
     <div class="kyobo-box" id="mKyoboBox"></div>
+
+    <!-- 교보문고 검색 후보 선택기 -->
+    <div class="kyobo-picker" id="mKyoboPicker">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+        <strong style="font-size:0.86rem;">🔎 교보문고 검색 결과에서 정확한 책 선택</strong>
+        <button class="btn secondary sm" id="btnClosePicker">닫기</button>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <input type="text" id="kpQuery" style="flex:1;" placeholder="검색어 수정 (예: 도서명 또는 저자 추가)" />
+        <button class="btn sm" id="btnKpSearch">검색</button>
+      </div>
+      <div class="kp-list" id="kpList"></div>
+    </div>
 
     <!-- 시리즈 컬렉션 관리 -->
     <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; align-items:center;">
@@ -1084,8 +1111,62 @@ function openBookModal(book) {
   document.getElementById("mVolumeInput").value = book.volume || "";
   document.getElementById("mNote").value = book.note || "";
   document.getElementById("mTags").value = (book.tags || []).join(", ");
+  document.getElementById("mKyoboPicker").classList.remove("open");
+  document.getElementById("kpList").innerHTML = "";
   updateModalWidgets();
   document.getElementById("bookModal").classList.add("open");
+}
+
+async function runKyoboCandidateSearch(keyword) {
+  const picker = document.getElementById("mKyoboPicker");
+  const listEl = document.getElementById("kpList");
+  picker.classList.add("open");
+  document.getElementById("kpQuery").value = keyword;
+  listEl.innerHTML = '<div style="font-size:0.82rem; color:var(--muted); padding:10px; text-align:center;">교보문고에서 검색 중...</div>';
+
+  try {
+    const res = await api("./api/kyobo/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keyword, limit: 10 }),
+    });
+    const items = res.items || [];
+    appState.kpItems = items;
+    if (items.length === 0) {
+      listEl.innerHTML = '<div style="font-size:0.82rem; color:var(--muted); padding:10px; text-align:center;">검색 결과가 없습니다. 검색어를 짧게 줄이거나 부제를 빼고 다시 검색해 보세요.</div>';
+      return;
+    }
+    listEl.innerHTML = items.map((it, idx) => `
+      <div class="kp-item">
+        ${it.cover_url ? `<img class="kp-thumb" src="${esc(it.cover_url)}" alt="표지" />` : '<div class="kp-thumb"></div>'}
+        <div style="flex:1; min-width:0; font-size:0.8rem;">
+          <div style="font-weight:800; word-break:keep-all;">${esc(it.kyobo_title || "(제목 없음)")}</div>
+          ${(it.subtitle || it.series_info) ? `<div style="color:var(--primary); font-size:0.75rem;">${esc([it.subtitle, it.series_info].filter(Boolean).join(" · "))}</div>` : ""}
+          <div style="color:var(--muted); font-size:0.75rem;">${esc([it.authors, it.publisher, it.publish_date].filter(Boolean).join(" · "))}</div>
+          ${it.kyobo_rating ? `<div style="font-size:0.73rem;">🍀 ${esc(it.kyobo_rating)} ${esc(it.review_count || "")} ${esc(it.sale_price || "")}</div>` : ""}
+        </div>
+        <button class="btn sm kp-pick-btn" data-idx="${idx}">선택</button>
+      </div>
+    `).join("");
+
+    listEl.querySelectorAll(".kp-pick-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const chosen = appState.kpItems[Number(btn.dataset.idx)];
+        if (!chosen || !appState.modalBook) return;
+        await api("./api/kyobo/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: appState.modalBook.title, item: chosen }),
+        });
+        showToast("선택한 교보문고 도서 정보와 표지로 업데이트했습니다!");
+        await loadData();
+        const updated = (appState.data?.catalog?.books || []).find(x => x.id === appState.modalBook.id);
+        if (updated) openBookModal(updated);
+      });
+    });
+  } catch (e) {
+    listEl.innerHTML = `<div style="color:var(--terra); font-size:0.82rem; padding:10px;">검색 오류: ${esc(e.message)}</div>`;
+  }
 }
 
 function updateModalWidgets() {
@@ -1338,18 +1419,22 @@ document.getElementById("mSaveBtn").addEventListener("click", async () => {
 });
 document.getElementById("mKyoboRefresh").addEventListener("click", async () => {
   if (!appState.modalBook) return;
-  showToast("교보문고에서 도서 정보를 찾는 중...");
-  try {
-    const res = await api("./api/kyobo/book", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: appState.modalBook.title, author: appState.modalBook.author || "" }),
-    });
-    showToast(res.data?.found ? "교보문고 정보를 업데이트했습니다!" : "교보문고에서 일치하는 도서를 찾지 못했습니다.");
-    await loadData();
-    const updated = (appState.data?.catalog?.books || []).find(x => x.id === appState.modalBook.id);
-    if (updated) openBookModal(updated);
-  } catch (e) { showToast("조회 실패: " + e.message); }
+  await runKyoboCandidateSearch(appState.modalBook.title);
+});
+document.getElementById("btnClosePicker").addEventListener("click", () => {
+  document.getElementById("mKyoboPicker").classList.remove("open");
+});
+document.getElementById("btnKpSearch").addEventListener("click", async () => {
+  const kw = document.getElementById("kpQuery").value.trim();
+  if (!kw) return showToast("검색어를 입력하세요.");
+  await runKyoboCandidateSearch(kw);
+});
+document.getElementById("kpQuery").addEventListener("keydown", async e => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    const kw = document.getElementById("kpQuery").value.trim();
+    if (kw) await runKyoboCandidateSearch(kw);
+  }
 });
 document.getElementById("mAddReborrow").addEventListener("click", async () => {
   if (!appState.modalBook) return;
@@ -1515,6 +1600,24 @@ def create_web_app(service: JglibAddonService) -> web.Application:
         data = await service.enrich_single_book(title, str(body.get("author") or ""))
         return web.json_response({"ok": True, "data": data})
 
+    async def handle_kyobo_search(request: web.Request) -> web.Response:
+        body: dict[str, Any] = await request.json()
+        keyword = str(body.get("keyword") or "").strip()
+        if not keyword:
+            return web.json_response({"error": "검색어를 입력하세요."}, status=400)
+        limit = max(1, min(15, int(body.get("limit") or 10)))
+        items = await service.search_kyobo_list(keyword, limit=limit)
+        return web.json_response({"ok": True, "items": items})
+
+    async def handle_kyobo_select(request: web.Request) -> web.Response:
+        body: dict[str, Any] = await request.json()
+        title = str(body.get("title") or "").strip()
+        item = body.get("item")
+        if not title or not isinstance(item, dict):
+            return web.json_response({"error": "도서명과 선택 항목이 필요합니다."}, status=400)
+        saved = service.select_kyobo_candidate(title, item)
+        return web.json_response({"ok": True, "data": saved})
+
     async def handle_add_reborrow(request: web.Request) -> web.Response:
         body: dict[str, Any] = await request.json()
         title = str(body.get("title") or "").strip()
@@ -1571,6 +1674,8 @@ def create_web_app(service: JglibAddonService) -> web.Application:
     app.router.add_post("/api/book-meta", handle_book_meta)
     app.router.add_post("/api/kyobo/enrich", handle_kyobo_enrich)
     app.router.add_post("/api/kyobo/book", handle_kyobo_book)
+    app.router.add_post("/api/kyobo/search", handle_kyobo_search)
+    app.router.add_post("/api/kyobo/select", handle_kyobo_select)
     app.router.add_post("/api/reborrow", handle_add_reborrow)
     app.router.add_delete("/api/reborrow/{item_id}", handle_delete_reborrow)
     app.router.add_post("/api/import", handle_import)

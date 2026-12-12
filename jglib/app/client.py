@@ -491,7 +491,10 @@ class JglibClient:
                 )
                 break
 
-            if page >= detected_max_page:
+            # KOLAS 페이지네이션은 한 블록에 10페이지까지만 번호를 표시하므로,
+            # 현재 페이지가 10건 이상 가득 찼다면 page == detected_max_page(예: 10)라도
+            # 다음 블록(11페이지~)을 계속 탐색한다. (10건 미만이면 마지막 페이지로 종료)
+            if len(page_books) < 10 and page >= detected_max_page:
                 break
             page += 1
 
@@ -521,12 +524,12 @@ class JglibClient:
             full_scan=full_scan,
         )
 
-        # 전체 이력 수집 시 기간 필터가 있으면 과거 연도(올해-1 ~ start_year)도 순차 조회
+        # 전체 이력 수집 시 기간 필터가 있으면 올해(1/1~12/31)와 과거 연도(올해-1 ~ start_year) 모두 순차 조회
         if full_scan and date_filter:
             cur_year = today_kst().year
             sep = date_filter["sep"]
             empty_streak = 0
-            for yr in range(cur_year - 1, start_year - 1, -1):
+            for yr in range(cur_year, start_year - 1, -1):
                 extra = {
                     date_filter["start_name"]: f"{yr:04d}{sep}01{sep}01",
                     date_filter["end_name"]: f"{yr:04d}{sep}12{sep}31",
@@ -544,14 +547,15 @@ class JglibClient:
                     all_books.extend(yr_books)
                     empty_streak = 0
                 else:
-                    empty_streak += 1
-                    if empty_streak >= 2:
-                        _LOGGER.info(
-                            "[%s] %d년 포함 연속 2개 연도 이력 없음 — 과거 연도 조회 종료",
-                            account_name,
-                            yr,
-                        )
-                        break
+                    if yr < cur_year:
+                        empty_streak += 1
+                        if empty_streak >= 2:
+                            _LOGGER.info(
+                                "[%s] %d년 포함 연속 2개 연도 이력 없음 — 과거 연도 조회 종료",
+                                account_name,
+                                yr,
+                            )
+                            break
 
         _LOGGER.info("[%s] 대출이력 총 %d건 수집 완료", account_name, len(all_books))
         return all_books

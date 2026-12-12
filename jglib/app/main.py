@@ -28,7 +28,7 @@ from .const import (
     KST,
     now_kst,
 )
-from .kyobo import KyoboCache, fetch_kyobo_book_info
+from .kyobo import KyoboCache, fetch_kyobo_book_info, search_kyobo_candidates
 from .mqtt_bridge import MqttBridge
 from .storage import JglibStorage
 from .web import create_web_app
@@ -297,6 +297,19 @@ class JglibAddonService:
             data = await fetch_kyobo_book_info(session, title, author)
         self.kyobo_cache.put(title, data)
         return data
+
+    async def search_kyobo_list(self, keyword: str, limit: int = 10) -> list[dict[str, Any]]:
+        """교보문고에서 선택 가능한 도서 후보 리스트를 검색한다."""
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            return await search_kyobo_candidates(session, keyword, limit=limit)
+
+    def select_kyobo_candidate(self, title: str, item: dict[str, Any]) -> dict[str, Any]:
+        """사용자가 선택한 교보문고 도서 정보를 캐시에 영구 반영한다."""
+        selected = dict(item)
+        selected["found"] = True
+        self.kyobo_cache.put(title, selected)
+        return selected
 
     async def scheduler_loop(self) -> None:
         if self.sync_interval_minutes <= 0:
