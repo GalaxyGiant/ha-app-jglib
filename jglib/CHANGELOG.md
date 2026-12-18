@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.3
+
+- `config.yaml`에 `panel_admin: false` 추가하여 Home Assistant 비관리자(가족 일반 계정)도 정관도서관 Ingress 앱에 접근할 수 있도록 허용
+
 ## 1.4.2
 
 - 모바일 HA 앱(사이드바/헤더 숨김 환경)에서도 대시보드로 바로 복귀할 수 있도록 우측 상단에 **`🏠 홈으로`** 버튼 추가 (`/home-bubble/home`으로 SPA 즉시 이동)
