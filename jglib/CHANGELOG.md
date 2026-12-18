@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.4
+
+- 모바일 HA 앱 및 비관리자 계정에서 정관도서관 Ingress 화면을 열 때 `kiosk-mode`와 동일하게 상단 HA 타이틀바를 자동으로 숨기고 전체 화면으로 표시하도록 개선
+
 ## 1.4.3
 
 - `config.yaml`에 `panel_admin: false` 추가하여 Home Assistant 비관리자(가족 일반 계정)도 정관도서관 Ingress 앱에 접근할 수 있도록 허용
