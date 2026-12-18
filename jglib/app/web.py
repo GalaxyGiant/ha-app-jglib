@@ -1569,54 +1569,77 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
 function hideParentHaIngressHeader() {
   try {
     if (!window.top || window.top === window) return;
-    const ua = navigator.userAgent || "";
+    const ua = (navigator.userAgent || "") + " " + (window.top.navigator?.userAgent || "");
     const haEl = window.top.document.querySelector("home-assistant");
     const isAdmin = haEl?.hass?.user?.is_admin;
-    const isHaApp = /home\s*assistant/i.test(ua);
-    // kiosk-mode 규칙과 동일: 모바일 HA 앱이거나 비관리자일 때만 상단 HA 타이틀바 숨김
+    const isHaApp =
+      /home\s*assistant/i.test(ua) ||
+      Boolean(window.top.externalApp) ||
+      Boolean(window.top.webkit?.messageHandlers?.externalBus);
+    // 모바일 HA 앱이거나 비관리자일 때 상단 HA 타이틀바 숨김
     if (!isHaApp && isAdmin !== false) return;
 
-    const injectStyle = (root) => {
-      if (!root || root.querySelector("#jglib-hide-ha-header")) return false;
+    const css = `
+      .toolbar, header, .header, .mdc-top-app-bar, ha-menu-button, .title {
+        display: none !important;
+        height: 0 !important;
+        min-height: 0 !important;
+        padding: 0 !important;
+        margin: 0 !important;
+      }
+      .content, main, .mdc-top-app-bar--fixed-adjust, iframe {
+        padding-top: 0 !important;
+        margin-top: 0 !important;
+        top: 0 !important;
+        height: 100dvh !important;
+        max-height: 100dvh !important;
+      }
+    `;
+
+    const injectIntoRoot = (root) => {
+      if (!root || root.querySelector("#jglib-hide-ha-header")) return;
       const st = window.top.document.createElement("style");
       st.id = "jglib-hide-ha-header";
-      st.textContent = `
-        .toolbar, header, .header, .mdc-top-app-bar { display: none !important; height: 0 !important; min-height: 0 !important; }
-        .content, main, .mdc-top-app-bar--fixed-adjust {
-          padding-top: 0 !important; margin-top: 0 !important;
-          height: 100dvh !important; max-height: 100dvh !important;
-        }
-      `;
+      st.textContent = css;
       root.appendChild(st);
-      return true;
     };
 
-    const walk = (node, inIngress) => {
+    const applyFromFrame = () => {
+      let node = window.frameElement;
       if (!node) return false;
-      const tag = (node.tagName || "").toLowerCase();
-      const nowIngress = inIngress || tag.includes("ingress") || tag === "ha-panel-iframe";
-      if (nowIngress && (tag === "hass-subpage" || tag === "ha-top-app-bar-fixed")) {
-        if (node.shadowRoot) {
-          injectStyle(node.shadowRoot);
-          return true;
+      let hit = false;
+      for (let depth = 0; depth < 8 && node; depth++) {
+        const root = node.getRootNode ? node.getRootNode() : null;
+        const host = root && root.host ? root.host : null;
+        const hostTag = (host?.tagName || "").toLowerCase();
+        if (hostTag === "home-assistant-main" || hostTag === "home-assistant") break;
+
+        if (root && root !== window.top.document) {
+          injectIntoRoot(root);
+          // 자식 hass-subpage / ha-top-app-bar-fixed 내부 shadowRoot에도 주입
+          root.querySelectorAll("hass-subpage, ha-top-app-bar-fixed, hass-tabs-subpage").forEach(el => {
+            if (el.shadowRoot) injectIntoRoot(el.shadowRoot);
+          });
+          hit = true;
         }
-      }
-      if (node.shadowRoot) {
-        for (const ch of node.shadowRoot.children) {
-          if (walk(ch, nowIngress)) return true;
+        // 현재 엘리먼트가 hass-subpage / ha-top-app-bar-fixed 자체인 경우
+        const nodeTag = (node.tagName || "").toLowerCase();
+        if (node.shadowRoot && (nodeTag.includes("subpage") || nodeTag.includes("app-bar") || nodeTag.includes("ingress"))) {
+          injectIntoRoot(node.shadowRoot);
+          hit = true;
         }
+        node = node.parentElement || host;
       }
-      for (const ch of (node.children || [])) {
-        if (walk(ch, nowIngress)) return true;
-      }
-      return false;
+      return hit;
     };
 
     let tries = 0;
     const tick = () => {
-      if (walk(haEl || window.top.document.body, false) || tries >= 8) return;
-      tries++;
-      setTimeout(tick, 250);
+      applyFromFrame();
+      if (tries < 6) {
+        tries++;
+        setTimeout(tick, 300);
+      }
     };
     tick();
   } catch (e) {}

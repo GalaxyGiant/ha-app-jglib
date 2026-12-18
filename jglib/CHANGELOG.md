@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.5
+
+- HA 모바일 앱(`externalApp` / `externalBus` 포함) 감지 보강 및 `window.frameElement`에서 상위 Ingress Shadow DOM을 직접 역추적해 HA 상단 타이틀바를 확실히 숨기도록 수정
+
 ## 1.4.4
 
 - 모바일 HA 앱 및 비관리자 계정에서 정관도서관 Ingress 화면을 열 때 `kiosk-mode`와 동일하게 상단 HA 타이틀바를 자동으로 숨기고 전체 화면으로 표시하도록 개선
