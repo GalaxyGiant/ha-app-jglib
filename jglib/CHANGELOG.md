@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.0
+
+- **내장 Streamable HTTP MCP 서버 추가 (포트 `8097`, `/jglib-mcp` · `/mcp`)**:
+  - 외부 AI 봇(Muse 등)이 정관도서관 가족 서재 데이터를 직접 조회할 수 있도록 MCP 프로토콜(`2025-11-25`, `2025-06-18`, `2025-03-26`) 및 Bearer API Key 인증 지원
+  - 읽기 전용 MCP 도구 6종 제공:
+    - `lib_current_loans`: 현재 대출중 도서·반납예정일(D-Day)·반납 임박/연체·다 읽음 여부
+    - `lib_search_history`: 가족 서재(중복 제거 완료) 복합 검색·필터
+    - `lib_series_status`: 시리즈별 읽은 권수·빠진 권·추천 다음 권·연관 테마(`✨ 최신·연관순`)
+    - `lib_reading_stats`: 가족별·연도/월별 독서량, 재대출 TOP, 최근 관심 테마 집계
+    - `lib_reborrow_list`: `📌 빌릴 책` 보관 목록 조회
+    - `lib_search_library`: 정관도서관·정관어린이도서관 실시간 소장 및 대출가능 여부 검색
+
 ## 1.5.5
 
 - **시리즈 자동 통합 정밀도 강화**:

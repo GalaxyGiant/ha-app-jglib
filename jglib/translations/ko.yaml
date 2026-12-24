@@ -35,6 +35,12 @@ configuration:
   mqtt_topic_prefix:
     name: "MQTT 토픽 접두사"
     description: "기본값: jglib"
+  mcp_enabled:
+    name: "내장 MCP 서버 활성화 (AI 봇 연동)"
+    description: "Streamable HTTP MCP 서버(포트 8097, /jglib-mcp)를 활성화합니다. 활성화 시 반드시 MCP API Key를 설정하세요."
+  mcp_api_key:
+    name: "MCP API Key (Bearer 인증 토큰)"
+    description: "외부 AI 봇(Muse 등)이 MCP 서버에 접속할 때 Authorization: Bearer <키>로 전달할 비밀 키입니다."
   log_level:
     name: "로그 레벨"
     description: "애드온 로그 상세 수준"

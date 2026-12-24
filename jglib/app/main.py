@@ -36,6 +36,7 @@ from .kyobo import (
     search_kyobo_candidates,
     smart_refetch_kyobo_book,
 )
+from .mcp_server import MCP_PORT, create_mcp_web_app
 from .mqtt_bridge import MqttBridge
 from .storage import JglibStorage
 from .web import create_web_app
@@ -128,6 +129,8 @@ class JglibAddonService:
         self.sync_interval_minutes = int(
             options.get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES)
         )
+        self.mcp_enabled = bool(options.get("mcp_enabled", False))
+        self.mcp_api_key = str(options.get("mcp_api_key") or "").strip()
         self.due_soon_days = int(options.get("due_soon_days", DEFAULT_DUE_SOON_DAYS))
         self.request_delay_seconds = int(
             options.get("request_delay_seconds", DEFAULT_REQUEST_DELAY_SECONDS)
@@ -589,6 +592,22 @@ class JglibAddonService:
         await site.start()
         _LOGGER.info("정관도서관 Ingress 웹 UI 시작됨 (포트 8099)")
 
+        # 내장 Streamable HTTP MCP 서버 시작 (mcp_enabled=true & mcp_api_key 설정 시)
+        mcp_runner: web.AppRunner | None = None
+        if self.mcp_enabled and self.mcp_api_key:
+            mcp_app = create_mcp_web_app(self)
+            mcp_runner = web.AppRunner(mcp_app, access_log=None)
+            await mcp_runner.setup()
+            mcp_site = web.TCPSite(mcp_runner, host="0.0.0.0", port=MCP_PORT)
+            await mcp_site.start()
+            _LOGGER.info("정관도서관 내장 MCP 서버 시작됨 (포트 %d, /mcp · /jglib-mcp)", MCP_PORT)
+        else:
+            _LOGGER.info(
+                "정관도서관 내장 MCP 서버 비활성화 (mcp_enabled=%s, api_key_set=%s)",
+                self.mcp_enabled,
+                bool(self.mcp_api_key),
+            )
+
         # 캐시가 비어 있고 계정이 설정되어 있으면 최초 1회 동기화
         has_creds = any(a["username"] and a["password"] for a in self.accounts)
         if not self.storage.has_any_data() and has_creds:
@@ -611,6 +630,8 @@ class JglibAddonService:
         dday_task.cancel()
         if self.mqtt:
             self.mqtt.stop()
+        if mcp_runner:
+            await mcp_runner.cleanup()
         await runner.cleanup()
         _LOGGER.info("정관도서관 애드온 정상 종료")
 

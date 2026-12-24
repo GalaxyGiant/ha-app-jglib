@@ -1,5 +1,5 @@
 name: "정관도서관 대출관리"
-version: "1.5.5"
+version: "1.6.0"
 slug: "jglib"
 description: "부산 정관도서관 가족 계정 통합 도서 대출 현황, 시리즈 관리, 반납 알림 및 MQTT 연동 애드온"
 arch:
@@ -19,6 +19,10 @@ ingress_port: 8099
 panel_icon: "mdi:bookshelf"
 panel_title: "정관도서관"
 panel_admin: false
+ports:
+  8097/tcp: 8097
+ports_description:
+  8097/tcp: "Streamable HTTP MCP 서버 (AI 봇 연동용)"
 options:
   accounts:
     - name: "엄마"
@@ -44,6 +48,8 @@ options:
   mqtt_username: ""
   mqtt_password: ""
   mqtt_topic_prefix: "jglib"
+  mcp_enabled: false
+  mcp_api_key: ""
   log_level: "info"
 schema:
   accounts:
@@ -62,4 +68,6 @@ schema:
   mqtt_username: "str?"
   mqtt_password: "password?"
   mqtt_topic_prefix: str
+  mcp_enabled: bool
+  mcp_api_key: "password?"
   log_level: "list(debug|info|warning|error)"
