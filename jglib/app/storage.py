@@ -477,9 +477,10 @@ class JglibStorage:
         monthly_counts: dict[str, int] = {}
         member_counts: dict[str, int] = {}
 
-        # 1패스: 각 도서의 초기 시리즈·권수 해석 및 시리즈명 빈도 집계
+        # 1패스: 각 도서의 초기 시리즈·권수 해석 및 시리즈명 빈도·권수 집계
         raw_items: list[dict[str, Any]] = []
         series_counts: dict[str, int] = {}
+        series_volumes: dict[str, set[int]] = {}
         for bid, rec in merged.items():
             is_current = bid in current_ids
             meta = meta_map.get(bid) or {}
@@ -491,6 +492,8 @@ class JglibStorage:
             s_name, vol = self._resolve_series(rec, meta, kyobo)
             if s_name:
                 series_counts[s_name] = series_counts.get(s_name, 0) + 1
+                if vol is not None:
+                    series_volumes.setdefault(s_name, set()).add(int(vol))
             raw_items.append(
                 {
                     "bid": bid,
@@ -504,8 +507,8 @@ class JglibStorage:
                 }
             )
 
-        # 유사 시리즈명 자동 통합 맵 생성 (띄어쓰기/대소문자/앞괄호 접두어 탈락 통합)
-        canonical_map = build_series_canonical_map(series_counts)
+        # 유사 시리즈명 자동 통합 맵 생성 (띄어쓰기/대소문자/'의'/앞괄호 접두어/꼬리말 누수 통합)
+        canonical_map = build_series_canonical_map(series_counts, series_volumes)
 
         groups: dict[str, list[dict[str, Any]]] = {}
         for item in raw_items:
@@ -828,10 +831,14 @@ class JglibStorage:
 
         # 유사 시리즈명 자동 통합 맵 적용
         series_counts: dict[str, int] = {}
+        series_volumes: dict[str, set[int]] = {}
         for row in cur_rows + hist_rows:
             if row.get("series"):
-                series_counts[row["series"]] = series_counts.get(row["series"], 0) + 1
-        canonical_map = build_series_canonical_map(series_counts)
+                s_key = row["series"]
+                series_counts[s_key] = series_counts.get(s_key, 0) + 1
+                if row.get("volume") is not None:
+                    series_volumes.setdefault(s_key, set()).add(int(row["volume"]))
+        canonical_map = build_series_canonical_map(series_counts, series_volumes)
         for row in cur_rows + hist_rows:
             if row.get("series") and not row.get("_has_override"):
                 row["series"] = canonical_map.get(row["series"], row["series"])
