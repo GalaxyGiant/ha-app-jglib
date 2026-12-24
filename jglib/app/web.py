@@ -533,6 +533,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="returned">✅ 반납완료</option>
       </select>
       <select id="libSort">
+        <option value="related_recent">✨ 최신·연관순</option>
         <option value="date_desc">최신 대출순</option>
         <option value="date_asc">오래된 순</option>
         <option value="reloan_desc">재대출 많은 순</option>
@@ -567,7 +568,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- 탭 3: 다음 권 찾기 (시리즈 현황) -->
   <section class="tab-panel" id="tab-series">
     <div class="search-bar">
-      <input type="text" id="seriesSearch" placeholder="시리즈명, 읽은 권수, 빠진 권수 통합 검색 (예: 흔한남매, 12)" />
+      <input type="text" id="seriesSearch" placeholder="시리즈명, 연관 테마(예: 타키 포오, 쿠키런), 권수 검색" />
+      <select id="seriesSort" style="min-width:128px;">
+        <option value="related_recent">✨ 최신·연관순</option>
+        <option value="date_desc">최신 대출순</option>
+        <option value="count_desc">읽은 권수순</option>
+        <option value="title_asc">가나다순</option>
+      </select>
+      <select id="seriesPeriod" style="min-width:104px;">
+        <option value="ALL">전체 기간</option>
+        <option value="1y">최근 1년</option>
+        <option value="6m">최근 6개월</option>
+      </select>
       <button class="btn secondary" id="btnClearSearch">지우기</button>
     </div>
     <div class="chips" id="seriesFilterChips" style="margin-bottom:14px;">
@@ -1086,6 +1098,7 @@ function renderSeriesCollectionCard(col) {
         <div class="cover-overlay">
           <div class="poster-top-row">
             <span class="poster-vol col-badge">📚 시리즈 · ${col.books.length}권</span>
+            ${col.franchise ? `<span class="poster-vol" style="background:rgba(37,99,235,0.85);">🔗 ${esc(col.franchise)}</span>` : ""}
           </div>
           <div>
             <div class="poster-title">${esc(col.series_name)}</div>
@@ -1140,7 +1153,7 @@ function renderLibrary(d) {
     if (q) {
       const k = b.kyobo || {};
       const hay = [
-        b.title, b.series, b.author, b.publisher, b.account, ...(b.accounts || []),
+        b.title, b.series, b.franchise, b.author, b.publisher, b.account, ...(b.accounts || []),
         b.loan_date, ...(b.loan_history || []).map(h => h.loan_date || ""), b.note,
         k.subtitle, k.series_info, ...(b.tags || []), ...(k.kyobo_tags || []),
       ].join(" ").toLowerCase();
@@ -1151,6 +1164,12 @@ function renderLibrary(d) {
 
   if (appState.activeSeries) {
     books.sort((a,b) => (a.volume || 999) - (b.volume || 999) || (b.loan_date || "").localeCompare(a.loan_date || ""));
+  } else if (sort === "related_recent") {
+    books.sort((a,b) =>
+      (b.related_sort_date || b.loan_date || "").localeCompare(a.related_sort_date || a.loan_date || "")
+      || (b.franchise || "").localeCompare(a.franchise || "", "ko")
+      || (b.loan_date || "").localeCompare(a.loan_date || "")
+    );
   } else if (sort === "date_desc") books.sort((a,b) => (b.loan_date || "").localeCompare(a.loan_date || ""));
   else if (sort === "date_asc") books.sort((a,b) => (a.loan_date || "").localeCompare(b.loan_date || ""));
   else if (sort === "reloan_desc") books.sort((a,b) => ((b.loan_count || 1) - (a.loan_count || 1)) || (b.loan_date || "").localeCompare(a.loan_date || ""));
@@ -1197,6 +1216,7 @@ function renderLibrary(d) {
         const cov = sBooks.find(x => x.cover_url)?.cover_url || "";
         const accs = [...new Set(sBooks.map(x => x.account))];
         const latest = sBooks.map(x => x.loan_date || "").sort().reverse()[0];
+        const franchise = sBooks.find(x => x.franchise)?.franchise || "";
         colCount++;
         cardsHtml.push(renderSeriesCollectionCard({
           series_name: b.series,
@@ -1204,6 +1224,7 @@ function renderLibrary(d) {
           cover_url: cov,
           accounts: accs,
           latest_date: latest,
+          franchise,
         }));
       } else {
         cardsHtml.push(renderBookPosterCard(b));
@@ -1507,18 +1528,43 @@ function renderReborrow(d) {
 
 function renderSeries(d) {
   const q = (document.getElementById("seriesSearch").value || "").trim().toLowerCase();
-  const list = (d.series || []).filter(s => {
+  const sSort = document.getElementById("seriesSort")?.value || "related_recent";
+  const sPeriod = document.getElementById("seriesPeriod")?.value || "ALL";
+  let cutoffDate = "";
+  if (sPeriod === "1y" || sPeriod === "6m") {
+    const dt = new Date();
+    dt.setMonth(dt.getMonth() - (sPeriod === "1y" ? 12 : 6));
+    cutoffDate = dt.toISOString().slice(0, 10);
+  }
+
+  let list = (d.series || []).filter(s => {
     if (appState.seriesFilter === "remaining" && s.completed) return false;
     if (appState.seriesFilter === "completed" && !s.completed) return false;
+    if (cutoffDate && (s.latest_loan_date || "") < cutoffDate) return false;
     if (q) {
       const hay = [
-        s.series_name, s.read_range, s.missing_range, s.next_recommended_text,
+        s.series_name, s.franchise, s.read_range, s.missing_range, s.next_recommended_text,
         ...(s.read_volumes || []).map(String), ...(s.missing_volumes || []).map(String),
       ].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
+
+  if (sSort === "related_recent") {
+    list.sort((a,b) =>
+      (b.related_sort_date || b.latest_loan_date || "").localeCompare(a.related_sort_date || a.latest_loan_date || "")
+      || (b.franchise || "").localeCompare(a.franchise || "", "ko")
+      || (b.latest_loan_date || "").localeCompare(a.latest_loan_date || "")
+      || (b.total_read - a.total_read)
+    );
+  } else if (sSort === "date_desc") {
+    list.sort((a,b) => (b.latest_loan_date || "").localeCompare(a.latest_loan_date || "") || (b.total_read - a.total_read));
+  } else if (sSort === "count_desc") {
+    list.sort((a,b) => (b.total_read - a.total_read) || (b.latest_loan_date || "").localeCompare(a.latest_loan_date || ""));
+  } else if (sSort === "title_asc") {
+    list.sort((a,b) => a.series_name.localeCompare(b.series_name, "ko"));
+  }
 
   const grid = document.getElementById("seriesGrid");
   if (list.length === 0) {
@@ -1531,7 +1577,10 @@ function renderSeries(d) {
         ${s.cover_url ? `<img class="loan-thumb" src="${esc(s.cover_url)}" loading="lazy" alt="표지" />` : ""}
         <div style="flex:1; min-width:0;">
           <div class="card-top">
-            <strong style="font-size:1.03rem;">${esc(s.series_name)}</strong>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;">
+              <strong style="font-size:1.03rem;">${esc(s.series_name)}</strong>
+              ${s.franchise ? `<button class="tag-chip franchise-filter-btn" data-fr="${esc(s.franchise)}" style="cursor:pointer; border:1px solid rgba(37,99,235,0.35); background:rgba(37,99,235,0.1); color:#2563eb;" title="같은 연관 테마 시리즈만 모아보기">🔗 ${esc(s.franchise)}</button>` : ""}
+            </div>
             <span class="pill ok">총 ${s.total_read}권</span>
           </div>
           <div class="rec-box ${s.completed ? "done" : ""}">
@@ -1570,6 +1619,12 @@ function renderSeries(d) {
 
   grid.querySelectorAll(".search-next-btn").forEach(btn => {
     btn.addEventListener("click", () => jumpToLibrarySearch(btn.dataset.q));
+  });
+  grid.querySelectorAll(".franchise-filter-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.getElementById("seriesSearch").value = btn.dataset.fr;
+      renderSeries(appState.data);
+    });
   });
   grid.querySelectorAll(".skip-vol-btn").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -1987,6 +2042,8 @@ document.getElementById("btnAddReborrow").addEventListener("click", async () => 
 });
 
 document.getElementById("seriesSearch").addEventListener("input", () => { if (appState.data) renderSeries(appState.data); });
+document.getElementById("seriesSort").addEventListener("change", () => { if (appState.data) renderSeries(appState.data); });
+document.getElementById("seriesPeriod").addEventListener("change", () => { if (appState.data) renderSeries(appState.data); });
 document.getElementById("btnClearSearch").addEventListener("click", () => {
   document.getElementById("seriesSearch").value = "";
   if (appState.data) renderSeries(appState.data);

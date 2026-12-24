@@ -70,6 +70,140 @@ def normalize_series_name(raw_series: str | None) -> str | None:
     return s
 
 
+# 동일 세계관/캐릭터 프랜차이즈 연관 그룹 감지 규칙
+# (출판사 그림책 라인은 유아기~초등 도서가 섞여 올라오지 않도록 의도적으로 제외)
+_FRANCHISE_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("타키 포오", ("타키포오", "타키 포오", "타키·포오", "캐릭온tv", "캐릭온티비")),
+    ("흔한남매", ("흔한남매", "흔한 남매", "흔한 국어", "흔한 호기심")),
+    ("쿠키런", ("쿠키런",)),
+    ("마법천자문", ("마법천자문", "마천 초등학교", "손오공의 한자")),
+    ("신비아파트", ("신비아파트",)),
+    ("에그박사", ("에그박사",)),
+    ("소맥거핀", ("소맥거핀",)),
+    ("엉덩이 탐정·댄디", ("엉덩이 탐정", "엉덩이탐정", "엉덩이 댄디", "엉덩이댄디")),
+    ("카카오프렌즈", ("카카오프렌즈", "카카오 프렌즈")),
+    ("도티&잠뜰", ("도티&잠뜰", "도티와 잠뜰", "잠뜰")),
+    ("설민석", ("설민석",)),
+    ("백앤아", ("백앤아",)),
+    ("비밀요원 레너드", ("비밀요원 레너드", "레너드")),
+    ("고구마머리 TV", ("고구마머리", "고구마 머리")),
+    ("미래소년 밍모", ("미래소년 밍모", "무한의 계단")),
+    ("멍냥연구소", ("멍냥연구소", "비마이펫")),
+    ("로블록스", ("로블록스",)),
+    ("포켓몬", ("포켓몬",)),
+    ("마인크래프트", ("마인크래프트",)),
+    ("브레드이발소", ("브레드이발소", "브레드 이발소")),
+    ("캐치! 티니핑", ("티니핑",)),
+    ("Why?", ("why?",)),
+    ("Maisy", ("maisy",)),
+    ("Fly Guy", ("fly guy",)),
+    ("Peppa Pig", ("peppa",)),
+]
+
+# 동적 접두어 프랜차이즈에서 제외할 일반어/출판사명
+_GENERIC_PREFIX_STOPWORDS: set[str] = {
+    "우리", "어린이", "초등", "세상", "신기한", "재미있는", "이상한", "비밀", "모험",
+    "웅진", "비룡소", "북극곰", "스콜라", "보랏빛소", "달리", "봄봄", "아이노리",
+    "그림책", "동화", "세계", "이야기", "the", "my", "our", "little", "big",
+}
+
+
+def detect_franchise(title: str = "", series_name: str | None = None) -> str:
+    """도서 원제(앞 괄호 포함)와 시리즈명에서 연관 프랜차이즈/테마명을 추출한다."""
+    raw = f"{title or ''} {series_name or ''}".lower()
+    raw_compact = raw.replace(" ", "").replace("·", "")
+    for label, keywords in _FRANCHISE_RULES:
+        for kw in keywords:
+            kw_l = kw.lower()
+            if kw_l in raw or kw_l.replace(" ", "").replace("·", "") in raw_compact:
+                return label
+    return ""
+
+
+def _date_within_months(d_old: str, d_ref: str, months: int = 18) -> bool:
+    """YYYY-MM-DD 문자열 d_old가 d_ref로부터 months개월 이내인지 판별한다."""
+    if not d_old or not d_ref or len(d_old) < 7 or len(d_ref) < 7:
+        return False
+    try:
+        y1, m1 = int(d_old[:4]), int(d_old[5:7])
+        y2, m2 = int(d_ref[:4]), int(d_ref[5:7])
+        return abs((y2 * 12 + m2) - (y1 * 12 + m1)) <= months
+    except (TypeError, ValueError):
+        return False
+
+
+def annotate_related_sort_meta(
+    items: list[dict[str, Any]],
+    *,
+    date_key: str,
+    title_key: str = "title",
+    series_key: str = "series",
+    recency_months: int = 18,
+) -> None:
+    """각 항목에 연관 테마(franchise)와 '최신·연관순' 정렬 키(related_sort_date)를 부여한다.
+
+    - 같은 프랜차이즈에 속한 시리즈/도서가 2종 이상이고 최근 recency_months개월 내 대출된 경우,
+      프랜차이즈의 가장 최근 대출일을 공유하여 최신순 상단에서 연관 책들이 나란히 묶여 나오도록 한다.
+    - 유아기 등 오래된 책(recency_months 초과)은 끌어올리지 않고 원래 대출일 위치(아래쪽)에 유지한다.
+    """
+    # 1) 기본 프랜차이즈 감지 + 동적 공통 첫 단어 후보 집계 (서로 다른 시리즈가 2개 이상 공유할 때만)
+    series_by_first_word: dict[str, set[str]] = {}
+    for it in items:
+        s_name = str(it.get(series_key) or "").strip()
+        if not s_name:
+            continue
+        first_tok = re.split(r"[\s·:：\-]+", s_name)[0].strip()
+        if len(first_tok) >= 2 and first_tok.lower() not in _GENERIC_PREFIX_STOPWORDS:
+            series_by_first_word.setdefault(first_tok, set()).add(s_name)
+
+    dynamic_brands = {
+        tok for tok, sset in series_by_first_word.items() if len(sset) >= 2
+    }
+
+    # 항목별 후보 프랜차이즈 배정
+    franchise_series_sets: dict[str, set[str]] = {}
+    franchise_latest_date: dict[str, str] = {}
+    item_raw_franchise: list[str] = []
+
+    for it in items:
+        fr = detect_franchise(
+            str(it.get(title_key) or ""),
+            str(it.get(series_key) or ""),
+        )
+        if not fr:
+            s_name = str(it.get(series_key) or "").strip()
+            if s_name:
+                first_tok = re.split(r"[\s·:：\-]+", s_name)[0].strip()
+                if first_tok in dynamic_brands:
+                    fr = first_tok
+        item_raw_franchise.append(fr)
+        if fr:
+            s_id = str(it.get(series_key) or it.get(title_key) or "")
+            franchise_series_sets.setdefault(fr, set()).add(s_id)
+            dt = str(it.get(date_key) or "")
+            if dt > franchise_latest_date.get(fr, ""):
+                franchise_latest_date[fr] = dt
+
+    # 2개 이상의 서로 다른 시리즈/도서가 묶일 때만 유효 프랜차이즈로 활성화
+    active_franchises = {
+        fr for fr, sset in franchise_series_sets.items() if len(sset) >= 2
+    }
+
+    for it, fr in zip(items, item_raw_franchise):
+        own_date = str(it.get(date_key) or "")
+        if fr and fr in active_franchises:
+            f_latest = franchise_latest_date.get(fr, own_date)
+            if _date_within_months(own_date, f_latest, months=recency_months):
+                it["franchise"] = fr
+                it["related_sort_date"] = f_latest
+            else:
+                it["franchise"] = fr
+                it["related_sort_date"] = own_date
+        else:
+            it["franchise"] = ""
+            it["related_sort_date"] = own_date
+
+
 def _compact_series_key(name: str) -> str:
     t = (name or "").replace("：", ":").replace("＆", "&").replace("＝", "=").lower()
     return re.sub(r"[\s.\-·:,()\[\]\"'!?~]+", "", t)
@@ -378,6 +512,28 @@ def build_series_summary(
             }
         )
 
-    # 최근 대출일 내림차순 -> 읽은 권수 내림차순
-    results.sort(key=lambda x: (x["latest_loan_date"], x["total_read"]), reverse=True)
+    # 각 시리즈의 원제들을 참고해 연관 프랜차이즈 및 '최신·연관순' 정렬 기준 부여
+    for r in results:
+        sample_titles = " ".join(str(b.get("title") or "") for b in r.get("books", [])[:5])
+        r["_sample_titles"] = sample_titles
+    annotate_related_sort_meta(
+        results,
+        date_key="latest_loan_date",
+        title_key="_sample_titles",
+        series_key="series_name",
+        recency_months=18,
+    )
+    for r in results:
+        r.pop("_sample_titles", None)
+
+    # 기본 정렬: 최신·연관순 (프랜차이즈 최신 대출일 내림차순 -> 프랜차이즈명 -> 개별 최신 대출일 -> 읽은 권수)
+    results.sort(
+        key=lambda x: (
+            x.get("related_sort_date") or x["latest_loan_date"],
+            x.get("franchise") or "",
+            x["latest_loan_date"],
+            x["total_read"],
+        ),
+        reverse=True,
+    )
     return results

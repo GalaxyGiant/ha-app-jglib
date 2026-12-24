@@ -16,6 +16,7 @@ from typing import Any
 from .const import calc_d_day, make_book_id, now_kst_str, today_kst
 from .kyobo import KyoboCache, extract_series_from_kyobo_info
 from .series import (
+    annotate_related_sort_meta,
     build_series_canonical_map,
     build_series_summary,
     normalize_book_dedup_key,
@@ -665,7 +666,22 @@ class JglibStorage:
                 }
             )
 
-        books.sort(key=lambda x: (x["loan_date"] or "", x["title"]), reverse=True)
+        annotate_related_sort_meta(
+            books,
+            date_key="loan_date",
+            title_key="title",
+            series_key="series",
+            recency_months=18,
+        )
+        books.sort(
+            key=lambda x: (
+                x.get("related_sort_date") or x["loan_date"] or "",
+                x.get("franchise") or "",
+                x["loan_date"] or "",
+                x["title"],
+            ),
+            reverse=True,
+        )
         return {
             "total_books": len(books),
             "total_loans_count": total_loans_count,
