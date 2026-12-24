@@ -523,9 +523,15 @@ class JglibStorage:
                 )
 
             rep = entries[0]
+            # 사용자가 '이미지 없음'으로 지정한 도서는 그룹 전체에서 표지를 비움
+            has_no_cover = any(
+                bool((kyobo_cache.get(e["rec"].get("title", "")) or {}).get("no_cover"))
+                for e in entries
+            ) if kyobo_cache else False
+
             # 표지·교보정보는 그룹 내 존재하는 항목 우선 사용
-            best_kyobo = rep["kyobo"]
-            if not best_kyobo:
+            best_kyobo = None if has_no_cover else rep["kyobo"]
+            if not has_no_cover and not best_kyobo:
                 for e in entries[1:]:
                     if e["kyobo"]:
                         best_kyobo = e["kyobo"]

@@ -29,7 +29,13 @@ from .const import (
     LIBRARIES,
     now_kst,
 )
-from .kyobo import KyoboCache, fetch_kyobo_book_info, search_kyobo_candidates
+from .kyobo import (
+    KyoboCache,
+    fetch_kyobo_book_info,
+    is_kyobo_match_suspicious,
+    search_kyobo_candidates,
+    smart_refetch_kyobo_book,
+)
 from .mqtt_bridge import MqttBridge
 from .storage import JglibStorage
 from .web import create_web_app
@@ -344,8 +350,111 @@ class JglibAddonService:
         """사용자가 선택한 교보문고 도서 정보를 캐시에 영구 반영한다."""
         selected = dict(item)
         selected["found"] = True
+        selected["manual_selected"] = True
+        selected["no_cover"] = False
         self.kyobo_cache.put(title, selected)
         return selected
+
+    def set_kyobo_no_cover(self, title: str) -> dict[str, Any]:
+        """사용자가 '이미지 없음(컬러 배경+제목 커버)'을 선택했을 때 캐시에 영구 기록한다."""
+        data = {
+            "found": False,
+            "no_cover": True,
+            "manual_selected": True,
+            "fetched_at_kst": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self.kyobo_cache.put(title, data)
+        return data
+
+    async def run_kyobo_fix_mismatches(self) -> dict[str, Any]:
+        """표지/도서명이 불일치하는 책만 골라 시리즈+권수 기반으로 자동 재검색해 교정한다."""
+        if self._kyobo_lock.locked():
+            return {"ok": False, "error": "이미 교보문고 표지 작업이 진행 중입니다."}
+
+        async with self._kyobo_lock:
+            self.kyobo_in_progress = True
+            self.kyobo_status_text = "불일치 표지 분석 중..."
+            try:
+                catalog = self.storage.get_library_catalog(self.kyobo_cache)
+                targets: list[dict[str, Any]] = []
+                seen_titles: set[str] = set()
+                for b in catalog["books"]:
+                    title = str(b.get("title") or "").strip()
+                    if not title or title.lower() in seen_titles:
+                        continue
+                    seen_titles.add(title.lower())
+                    raw_cached = self.kyobo_cache.get(title)
+                    suspicious, reason = is_kyobo_match_suspicious(
+                        title,
+                        b.get("series"),
+                        b.get("volume"),
+                        raw_cached,
+                    )
+                    if suspicious:
+                        targets.append(
+                            {
+                                "title": title,
+                                "series": b.get("series"),
+                                "volume": b.get("volume"),
+                                "author": str(b.get("author") or ""),
+                                "reason": reason,
+                            }
+                        )
+
+                if not targets:
+                    _LOGGER.info("불일치 표지 재검색: 교정할 불일치 도서가 없습니다.")
+                    return {"ok": True, "checked": 0, "fixed": 0, "unmatched": 0}
+
+                _LOGGER.info("불일치 표지 자동 재검색 시작: %d권 대상", len(targets))
+                fixed = 0
+                unmatched = 0
+                timeout = aiohttp.ClientTimeout(total=15)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    for idx, t in enumerate(targets, start=1):
+                        if self._stop_event.is_set():
+                            break
+                        self.kyobo_status_text = (
+                            f"불일치 표지 재검색 ({idx}/{len(targets)}) · 교정 {fixed}권"
+                        )
+                        matched = await smart_refetch_kyobo_book(
+                            session,
+                            t["title"],
+                            series=t["series"],
+                            volume=t["volume"],
+                            author=t["author"],
+                        )
+                        if matched:
+                            self.kyobo_cache.put(t["title"], matched)
+                            fixed += 1
+                            _LOGGER.info(
+                                "표지 교정 [%s]: %s -> %s",
+                                t["reason"],
+                                t["title"],
+                                matched.get("kyobo_title", ""),
+                            )
+                        else:
+                            unmatched += 1
+                        if idx < len(targets):
+                            await asyncio.sleep(0.8)
+
+                _LOGGER.info(
+                    "불일치 표지 자동 재검색 완료: 대상 %d권 중 %d권 교정 (미매칭 %d권)",
+                    len(targets),
+                    fixed,
+                    unmatched,
+                )
+                return {
+                    "ok": True,
+                    "checked": len(targets),
+                    "fixed": fixed,
+                    "unmatched": unmatched,
+                }
+            except Exception as err:
+                _LOGGER.error("불일치 표지 자동 재검색 오류: %s", err)
+                return {"ok": False, "error": str(err)}
+            finally:
+                self.kyobo_in_progress = False
+                self.kyobo_status_text = ""
 
     async def search_libraries(
         self, keyword: str, site_filter: str = "ALL"

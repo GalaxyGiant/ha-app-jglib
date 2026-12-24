@@ -589,6 +589,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="btn" id="btnSyncNow">지금 동기화 (대출중 + 신규 이력)</button>
         <button class="btn secondary" id="btnSyncFull">📚 전체 연도 대출이력 수집</button>
         <button class="btn secondary" id="btnKyoboEnrich">🖼️ 교보문고 표지·도서정보 채우기</button>
+        <button class="btn secondary" id="btnKyoboFixMismatches">🔧 불일치 표지 자동 재검색</button>
         <button class="btn secondary" id="btnExportJson">JSON 백업</button>
       </div>
       <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 12px; background:var(--card-2); border-radius:10px; margin-bottom:12px;">
@@ -641,9 +642,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <!-- 교보문고 검색 후보 선택기 -->
     <div class="kyobo-picker" id="mKyoboPicker">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; flex-wrap:wrap;">
         <strong style="font-size:0.86rem;">🔎 교보문고 검색 결과에서 정확한 책 선택</strong>
-        <button class="btn secondary sm" id="btnClosePicker">닫기</button>
+        <div style="display:flex; gap:6px;">
+          <button class="btn secondary sm" id="btnKpNoCover">🎨 이미지 없음(제목 커버)</button>
+          <button class="btn secondary sm" id="btnClosePicker">닫기</button>
+        </div>
       </div>
       <div style="display:flex; gap:6px;">
         <input type="text" id="kpQuery" style="flex:1;" placeholder="검색어 수정 (예: 도서명 또는 저자 추가)" />
@@ -688,6 +692,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
       <div style="display:flex; gap:6px; flex-wrap:wrap;">
         <button class="btn secondary sm" id="mKyoboRefresh">🔄 교보 정보 재검색</button>
+        <button class="btn secondary sm" id="mNoCoverBtn">🎨 이미지 없음</button>
         <button class="btn secondary sm" id="mSearchBook">🔍 도서 검색</button>
       </div>
       <button class="btn" id="mSaveBtn">💾 저장</button>
@@ -1773,6 +1778,14 @@ document.getElementById("btnKyoboEnrich").addEventListener("click", async () => 
   } catch (e) { showToast("요청 실패: " + e.message); }
 });
 
+document.getElementById("btnKyoboFixMismatches").addEventListener("click", async () => {
+  try {
+    const res = await api("./api/kyobo/fix-mismatches", { method: "POST" });
+    showToast(res.message || "불일치 표지 자동 재검색을 시작했습니다.");
+    await loadData();
+  } catch (e) { showToast("요청 실패: " + e.message); }
+});
+
 ["libSearch", "libAccountFilter", "libYearFilter", "libStatusFilter", "libSort", "chkGroupSeries"].forEach(id => {
   const ev = id === "libSearch" ? "input" : "change";
   document.getElementById(id).addEventListener(ev, () => { if (appState.data) renderLibrary(appState.data); });
@@ -1829,10 +1842,29 @@ document.getElementById("mSaveBtn").addEventListener("click", async () => {
   showToast("도서 기록과 시리즈 정보를 저장했습니다.");
   await loadData();
 });
+async function applyNoCoverForModalBook() {
+  if (!appState.modalBook) return;
+  await api("./api/kyobo/no-cover", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: appState.modalBook.title }),
+  });
+  document.getElementById("mKyoboPicker").classList.remove("open");
+  showToast("이미지 없음(컬러 배경 + 책 제목 커버)으로 변경했습니다.");
+  await loadData();
+  const updated = (appState.data?.catalog?.books || []).find(x => x.id === appState.modalBook.id);
+  if (updated) openBookModal(updated);
+}
+
 document.getElementById("mKyoboRefresh").addEventListener("click", async () => {
   if (!appState.modalBook) return;
-  await runKyoboCandidateSearch(appState.modalBook.title);
+  const s = document.getElementById("mSeriesInput").value.trim() || appState.modalBook.series || "";
+  const v = document.getElementById("mVolumeInput").value.trim() || (appState.modalBook.volume ? String(appState.modalBook.volume) : "");
+  const smartKw = (s && v) ? `${s} ${v}` : appState.modalBook.title;
+  await runKyoboCandidateSearch(smartKw);
 });
+document.getElementById("mNoCoverBtn").addEventListener("click", applyNoCoverForModalBook);
+document.getElementById("btnKpNoCover").addEventListener("click", applyNoCoverForModalBook);
 document.getElementById("btnClosePicker").addEventListener("click", () => {
   document.getElementById("mKyoboPicker").classList.remove("open");
 });
@@ -2142,6 +2174,22 @@ def create_web_app(service: JglibAddonService) -> web.Application:
         saved = service.select_kyobo_candidate(title, item)
         return web.json_response({"ok": True, "data": saved})
 
+    async def handle_kyobo_no_cover(request: web.Request) -> web.Response:
+        body: dict[str, Any] = await request.json()
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return web.json_response({"error": "도서명이 필요합니다."}, status=400)
+        saved = service.set_kyobo_no_cover(title)
+        return web.json_response({"ok": True, "data": saved})
+
+    async def handle_kyobo_fix_mismatches(request: web.Request) -> web.Response:
+        if service.kyobo_in_progress:
+            return web.json_response({"error": "이미 교보문고 표지 작업이 진행 중입니다."}, status=409)
+        asyncio.create_task(service.run_kyobo_fix_mismatches())
+        return web.json_response(
+            {"ok": True, "message": "불일치 표지만 골라 자동 재검색을 시작했습니다."}
+        )
+
     async def handle_add_reborrow(request: web.Request) -> web.Response:
         body: dict[str, Any] = await request.json()
         title = str(body.get("title") or "").strip()
@@ -2239,9 +2287,11 @@ def create_web_app(service: JglibAddonService) -> web.Application:
     app.router.add_post("/api/state", handle_state)
     app.router.add_post("/api/book-meta", handle_book_meta)
     app.router.add_post("/api/kyobo/enrich", handle_kyobo_enrich)
+    app.router.add_post("/api/kyobo/fix-mismatches", handle_kyobo_fix_mismatches)
     app.router.add_post("/api/kyobo/book", handle_kyobo_book)
     app.router.add_post("/api/kyobo/search", handle_kyobo_search)
     app.router.add_post("/api/kyobo/select", handle_kyobo_select)
+    app.router.add_post("/api/kyobo/no-cover", handle_kyobo_no_cover)
     app.router.add_post("/api/reborrow", handle_add_reborrow)
     app.router.add_post("/api/reborrow/{item_id}/refresh", handle_refresh_reborrow)
     app.router.add_delete("/api/reborrow/{item_id}", handle_delete_reborrow)

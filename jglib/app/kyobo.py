@@ -301,3 +301,148 @@ async def search_kyobo_candidates(
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         _LOGGER.debug("교보문고 후보 검색 오류 (%s): %s", q, err)
         return []
+
+
+def _compact_match_text(text: str) -> str:
+    t = (text or "").replace("：", ":").replace("＆", "&").replace("＝", "=").lower()
+    return re.sub(r"[\s.\-·:,()\[\]\"'!?~·/]+", "", t)
+
+
+def is_kyobo_match_suspicious(
+    title: str,
+    series: str | None,
+    volume: int | None,
+    kyobo_data: dict[str, Any] | None,
+) -> tuple[bool, str]:
+    """캐시된 교보문고 표지/정보가 도서와 불일치하는지 판별한다.
+
+    사용자가 직접 선택(manual_selected)했거나 '이미지 없음(no_cover)'으로 지정한 책은 건드리지 않는다.
+    """
+    if not kyobo_data:
+        return (bool(series), "missing_cache") if series else (False, "")
+    if kyobo_data.get("no_cover") or kyobo_data.get("manual_selected"):
+        return False, ""
+    if not kyobo_data.get("found"):
+        return (bool(series), "not_found_series") if series else (False, "")
+
+    kt = str(kyobo_data.get("kyobo_title") or "").strip()
+    si = str(kyobo_data.get("series_info") or "").strip()
+    sub = str(kyobo_data.get("subtitle") or "").strip()
+
+    if not kt:
+        return True, "kyobo_title_empty"
+
+    if series:
+        s_clean = re.split(r"\s*[=:]\s*", str(series).strip(), maxsplit=1)[0].strip()
+        sc = _compact_match_text(s_clean)
+        hay = _compact_match_text(f"{kt} {si} {sub}")
+        series_ok = (len(sc) >= 2 and sc in hay) or (len(sc) >= 4 and sc[:4] in hay)
+        if not series_ok:
+            return True, "series_mismatch"
+
+        if volume is not None:
+            vs = str(int(volume))
+            nums_in_meta = set(re.findall(r"\d+", f"{kt} {si} {sub}"))
+            if vs not in nums_in_meta:
+                return True, "volume_mismatch"
+
+    return False, ""
+
+
+def score_kyobo_candidate(
+    cand: dict[str, Any],
+    title: str,
+    series: str | None,
+    volume: int | None,
+) -> int:
+    """교보문고 검색 후보가 대상 도서(시리즈+권수 또는 도서명)와 얼마나 일치하는지 점수화한다."""
+    kt = str(cand.get("kyobo_title") or "").strip()
+    si = str(cand.get("series_info") or "").strip()
+    sub = str(cand.get("subtitle") or "").strip()
+    if not kt:
+        return -100
+
+    score = 0
+    if cand.get("cover_url"):
+        score += 15
+
+    hay = _compact_match_text(f"{kt} {si} {sub}")
+    kt_c = _compact_match_text(kt)
+
+    if series:
+        s_clean = re.split(r"\s*[=:]\s*", str(series).strip(), maxsplit=1)[0].strip()
+        sc = _compact_match_text(s_clean)
+        if len(sc) >= 2 and sc in kt_c:
+            score += 60
+        elif len(sc) >= 2 and sc in hay:
+            score += 45
+        elif len(sc) >= 4 and sc[:4] in hay:
+            score += 25
+        else:
+            score -= 50
+
+        if volume is not None:
+            vs = str(int(volume))
+            kt_nums = set(re.findall(r"\d+", kt))
+            all_nums = set(re.findall(r"\d+", f"{kt} {si} {sub}"))
+            if vs in kt_nums:
+                score += 45
+            elif vs in all_nums:
+                score += 30
+            elif kt_nums:
+                score -= 35
+            else:
+                score -= 15
+    else:
+        clean_t = re.sub(r"^(?:\[[^\]]+\]|\([^)]+\))\s*", "", (title or "").strip()).strip()
+        clean_t = re.split(r"\s*[:：]\s*", clean_t, maxsplit=1)[0].strip()
+        tc = _compact_match_text(clean_t)
+        if len(tc) >= 2 and (tc in kt_c or kt_c in tc):
+            score += 60
+        elif len(tc) >= 4 and tc[:4] in kt_c:
+            score += 30
+
+    return score
+
+
+async def smart_refetch_kyobo_book(
+    session: aiohttp.ClientSession,
+    title: str,
+    series: str | None = None,
+    volume: int | None = None,
+    author: str = "",
+) -> dict[str, Any] | None:
+    """시리즈+권수 우선 검색어('마법천자문 1' 등)로 후보를 조회해 일치도가 검증된 최적 도서를 반환한다."""
+    queries: list[str] = []
+    if series:
+        s_clean = re.split(r"\s*[=:]\s*", str(series).strip(), maxsplit=1)[0].strip()
+        if s_clean:
+            if volume is not None:
+                queries.append(f"{s_clean} {int(volume)}")
+                queries.append(f"{s_clean} {int(volume)}권")
+            else:
+                queries.append(s_clean)
+    for q in _build_search_queries(title, author):
+        if q not in queries:
+            queries.append(q)
+
+    min_score = 75 if (series and volume is not None) else 45
+    best_cand: dict[str, Any] | None = None
+    best_score = -999
+
+    for idx, q in enumerate(queries[:3]):
+        if idx > 0:
+            await asyncio.sleep(0.6 + random.uniform(0.0, 0.4))
+        cands = await search_kyobo_candidates(session, q, limit=8)
+        for c in cands:
+            sc = score_kyobo_candidate(c, title, series, volume)
+            if sc > best_score:
+                best_score = sc
+                best_cand = c
+        # 시리즈+권수 모두 정확히 일치하는 후보를 찾았으면 바로 확정
+        if best_score >= 100:
+            break
+
+    if best_cand and best_score >= min_score:
+        return best_cand
+    return None
