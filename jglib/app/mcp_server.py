@@ -1,4 +1,4 @@
-"""정관도서관 가족 서재 내장 Streamable HTTP MCP 서버 (:8097).
+"""정관도서관 가족 서재 내장 Streamable HTTP MCP 서버 (:8095).
 
 - 지원 프로토콜 버전: 2025-11-25, 2025-06-18, 2025-03-26
 - 인증: Authorization: Bearer <mcp_api_key> 또는 X-API-Key: <mcp_api_key>
@@ -31,7 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26")
 DEFAULT_PROTOCOL = "2025-06-18"
-MCP_PORT = 8097
+MCP_PORT = 8095
 
 TOOLS_SPEC: list[dict[str, Any]] = [
     {

@@ -37,7 +37,7 @@ configuration:
     description: "Default: jglib"
   mcp_enabled:
     name: "Enable Built-in MCP Server"
-    description: "Starts Streamable HTTP MCP server on port 8097 (/jglib-mcp) for AI assistants. Requires MCP API Key."
+    description: "Starts Streamable HTTP MCP server on port 8095 (/jglib-mcp) for AI assistants. Requires MCP API Key."
   mcp_api_key:
     name: "MCP API Key (Bearer Token)"
     description: "Secret Bearer token for authenticating remote MCP clients (e.g. Muse)."
