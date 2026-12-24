@@ -11,24 +11,83 @@ from typing import Any
 
 # 부제 제거 전/후 다양한 한국어 시리즈 권수 패턴
 # 예: "흔한남매 15", "설민석의 한국사 대모험. 28: ...", "마법천자문 52권",
+#     "(손오공의 한자 대탐험) 마법천자문. 50, 착해져라! 착할 선",
 #     "쿠키런 어드벤처 (34)", "이상한 과자 가게 전천당 [12]", "Why? 날씨 제3권"
 _SERIES_PATTERNS: list[re.Pattern[str]] = [
-    # 패턴 1: "제목. 12: 부제" 또는 "제목 12 - 부제" 또는 "제목 12권"
+    # 패턴 1: "제목. 12, 부제" / "제목. 12: 부제" / "제목 12 - 부제" / "제목 12권"
     re.compile(
-        r"^(?P<series>.+?)(?:\s*[.\-·]\s*|\s+)(?:제\s*)?(?P<vol>\d{1,3})\s*(?:권|화|집|편)?(?:\s*[:：\-–—(（\[].*)?$"
+        r"^(?P<series>.+?)(?:\s*[.\-·]\s*|\s+)(?:제\s*)?(?P<vol>\d{1,3})\s*(?:권|화|집|편)?(?:\s*[:：,\-–—(（\[].*)?$"
     ),
     # 패턴 2: "제목(12)" 또는 "제목 [12]"
     re.compile(
-        r"^(?P<series>.+?)\s*[\(\[（【]\s*(?:제\s*)?(?P<vol>\d{1,3})\s*(?:권|화|집|편)?\s*[\)\]）】](?:\s*[:：\-–—].*)?$"
+        r"^(?P<series>.+?)\s*[\(\[（【]\s*(?:제\s*)?(?P<vol>\d{1,3})\s*(?:권|화|집|편)?\s*[\)\]）】](?:\s*[:：,\-–—].*)?$"
     ),
     # 패턴 3: "제목: 부제 12" (콜론 뒤 숫자)
     re.compile(
-        r"^(?P<series>[^:：]+?)\s*[:：].*?\s+(?P<vol>\d{1,3})\s*(?:권)?$"
+        r"^(?P<series>[^:：]+?)\s*[:：].*?\s+(?P<vol>\d{1,3})\s*(?:권)?(?:\s*[,:：\-–—(（\[].*)?$"
     ),
 ]
 
+# 잡지/정기간행물 오인식 방지 (예: "어린이 수학동아 26년 1월 1호", "개똥이네 놀이터 25년 11월 241호")
+_MAGAZINE_RE = re.compile(r"(?:\d{2,4}년\s*\d{1,2}월|\d+\s*호\s*$)")
+
 # 연도(1900~2099) 등 권수가 아닌 숫자를 오인식하지 않도록 상한 제한
 MAX_REASONABLE_VOLUME = 200
+
+
+def normalize_series_name(raw_series: str | None) -> str | None:
+    """시리즈명에서 부제(: ...), 병기 영문명(=...), 불필요한 구두점/전각문자를 정리해 통일한다."""
+    if not raw_series:
+        return None
+    s = re.sub(r"\s+", " ", str(raw_series).strip())
+    if not s:
+        return None
+
+    # 전각 구두점 정규화
+    s = s.replace("：", ":").replace("＆", "&").replace("＝", "=")
+
+    # 앞쪽 괄호 태그 제거 (예: "[큰글자도서] ", "(개정판) ")
+    stripped = re.sub(r"^(?:\[[^\]]+\]|\([^)]+\))\s*", "", s).strip()
+    if stripped:
+        s = stripped
+
+    # 콜론 뒤 부제 제거 (예: "멍냥연구소 : 온 세상 반려가족..." -> "멍냥연구소")
+    if ":" in s:
+        left = re.split(r"\s*:\s*", s, maxsplit=1)[0].strip()
+        if len(left) >= 2:
+            s = left
+
+    # 등호 뒤 병기 영문명 제거 (예: "에그박사=Egg & bugs" -> "에그박사")
+    if "=" in s:
+        left = re.split(r"\s*=\s*", s, maxsplit=1)[0].strip()
+        if len(left) >= 2:
+            s = left
+
+    # 끝의 불필요한 구두점 정리 (?와 !는 'Why?' 같은 시리즈명 보존을 위해 유지)
+    s = re.sub(r"[\s.\-·:,/]+$", "", s).strip()
+    if len(s) < 2:
+        return None
+    return s
+
+
+def normalize_book_dedup_key(
+    title: str, series: str | None = None, volume: int | None = None
+) -> str:
+    """재대출 중복 제거용 정규화 도서 키를 생성한다."""
+    def _compact(text: str) -> str:
+        t = (text or "").replace("：", ":").replace("＆", "&").replace("＝", "=").lower()
+        return re.sub(r"[\s.\-·:,()\[\]\"'!?~]+", "", t)
+
+    norm_s = normalize_series_name(series)
+    if norm_s and volume is not None:
+        try:
+            iv = int(volume)
+            if iv > 0:
+                return f"sv:{_compact(norm_s)}#{iv}"
+        except (TypeError, ValueError):
+            pass
+
+    return f"t:{_compact(title)}"
 
 
 def parse_series_and_volume(title: str) -> tuple[str | None, int | None]:
@@ -37,7 +96,10 @@ def parse_series_and_volume(title: str) -> tuple[str | None, int | None]:
     if not clean:
         return None, None
 
-    # 앞쪽 괄호 태그 제거 (예: "[큰글자도서] ", "(개정판) ")
+    if _MAGAZINE_RE.search(clean):
+        return None, None
+
+    # 앞쪽 괄호 태그 제거 (예: "[큰글자도서] ", "(손오공의 한자 대탐험) ")
     stripped = re.sub(r"^(?:\[[^\]]+\]|\([^)]+\))\s*", "", clean).strip()
     if not stripped:
         stripped = clean
@@ -55,9 +117,8 @@ def parse_series_and_volume(title: str) -> tuple[str | None, int | None]:
         if vol <= 0 or vol > MAX_REASONABLE_VOLUME:
             continue
 
-        # 시리즈명 끝의 불필요한 구두점 정리
-        series_name = re.sub(r"[\s.\-·:：,/]+$", "", raw_series).strip()
-        if len(series_name) < 2:
+        series_name = normalize_series_name(raw_series)
+        if not series_name:
             continue
         return series_name, vol
 
@@ -105,7 +166,7 @@ def build_series_summary(
                 "accounts": set(),
                 "latest_loan_date": "",
                 "books": [],
-                "seen_book_keys": set(),
+                "seen_book_keys": {},
             }
         return groups[name]
 
@@ -117,6 +178,7 @@ def build_series_summary(
             parsed_s, parsed_v = parse_series_and_volume(title)
             s_name = s_name or parsed_s
             vol = vol if vol is not None else parsed_v
+        s_name = normalize_series_name(s_name) or s_name
         if not s_name or vol is None:
             return
 
@@ -131,18 +193,25 @@ def build_series_summary(
         if loan_date > g["latest_loan_date"]:
             g["latest_loan_date"] = loan_date
 
-        bkey = (int(vol), title)
+        bkey = int(vol)
         if bkey not in g["seen_book_keys"]:
-            g["seen_book_keys"].add(bkey)
-            g["books"].append(
-                {
-                    "volume": int(vol),
-                    "title": title,
-                    "account": rec.get("account", ""),
-                    "loan_date": loan_date,
-                    "is_current": is_current,
-                }
-            )
+            g["seen_book_keys"][bkey] = {
+                "volume": int(vol),
+                "title": title,
+                "account": rec.get("account", ""),
+                "loan_date": loan_date,
+                "is_current": is_current,
+                "loan_count": 1,
+            }
+            g["books"].append(g["seen_book_keys"][bkey])
+        else:
+            existing = g["seen_book_keys"][bkey]
+            existing["loan_count"] = existing.get("loan_count", 1) + 1
+            if is_current:
+                existing["is_current"] = True
+            if loan_date > (existing.get("loan_date") or ""):
+                existing["loan_date"] = loan_date
+                existing["account"] = rec.get("account", "") or existing["account"]
 
     for b in history_books:
         _add_record(b, is_current=False)
@@ -151,7 +220,8 @@ def build_series_summary(
 
     # 수동 JSON 임포트된 시리즈 병합
     for imp in imported_series or []:
-        s_name = str(imp.get("series_name") or imp.get("name") or "").strip()
+        raw_imp_name = str(imp.get("series_name") or imp.get("name") or "").strip()
+        s_name = normalize_series_name(raw_imp_name) or raw_imp_name
         if not s_name:
             continue
         g = _ensure_group(s_name)

@@ -263,6 +263,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-size: 0.7rem; font-weight: 800; backdrop-filter: blur(4px);
   }
   .poster-vol.col-badge { background: var(--amber); color: #fff; }
+  .poster-vol.reloan-badge { background: #7c3aed; color: #fff; }
+  .reloan-chip {
+    display: inline-flex; align-items: center; gap: 3px;
+    background: rgba(124, 58, 237, 0.13); color: #7c3aed;
+    border: 1px solid rgba(124, 58, 237, 0.32);
+    padding: 1px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 800;
+  }
+  .loan-history-box {
+    background: rgba(124, 58, 237, 0.07); border: 1px solid rgba(124, 58, 237, 0.28);
+    border-radius: 11px; padding: 10px 13px; margin-bottom: 12px; font-size: 0.82rem;
+  }
+  .lh-list { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; }
+  .lh-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; background: var(--card); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 9px; font-size: 0.79rem;
+  }
   .poster-title {
     font-size: 0.92rem; font-weight: 800; line-height: 1.3;
     display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
@@ -508,6 +525,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <select id="libYearFilter"><option value="ALL">전체 연도</option></select>
       <select id="libStatusFilter">
         <option value="ALL">전체 상태</option>
+        <option value="reloan">🔁 재대출한 책만</option>
         <option value="series_only">📚 시리즈물만</option>
         <option value="favorite">❤️ 즐겨찾기</option>
         <option value="rated">★ 별점 있음</option>
@@ -517,6 +535,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <select id="libSort">
         <option value="date_desc">최신 대출순</option>
         <option value="date_asc">오래된 순</option>
+        <option value="reloan_desc">재대출 많은 순</option>
         <option value="rating_desc">별점 높은 순</option>
         <option value="title_asc">가나다순</option>
         <option value="series_asc">시리즈별</option>
@@ -613,6 +632,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="mSub" style="font-size:0.8rem; color:var(--muted);"></div>
       </div>
     </div>
+
+    <!-- 재대출 이력 박스 -->
+    <div class="loan-history-box" id="mLoanHistoryBox" style="display:none;"></div>
 
     <!-- 교보문고 상세 정보 박스 -->
     <div class="kyobo-box" id="mKyoboBox"></div>
@@ -1002,6 +1024,7 @@ function renderLibraryControls(d) {
 function renderBookPosterCard(b) {
   const hasImg = !!b.cover_url;
   const k = b.kyobo || {};
+  const reloanCount = b.loan_count || 1;
   return `
     <div class="poster-card" data-bid="${esc(b.id)}">
       <div class="poster-cover ${hasImg ? "has-img" : ""}" style="${hasImg ? "" : "background:" + coverGradient(b) + ";"}">
@@ -1009,8 +1032,9 @@ function renderBookPosterCard(b) {
         <div class="cover-overlay">
           <div class="poster-top-row">
             <span class="acc-badge" style="background:${getAccountColor(b.account)};">${esc(b.account)}</span>
-            <span style="display:flex; gap:3px; align-items:center;">
+            <span style="display:flex; gap:3px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
               ${b.favorite ? "<span>❤️</span>" : ""}
+              ${reloanCount > 1 ? `<span class="poster-vol reloan-badge" title="재대출 도서">🔁 ${reloanCount}회</span>` : ""}
               ${b.volume ? `<span class="poster-vol">${b.volume}권</span>` : ""}
             </span>
           </div>
@@ -1025,6 +1049,7 @@ function renderBookPosterCard(b) {
           <span>📅 ${esc(b.loan_date || "-")}</span>
           <span class="stars">${renderStars(b.rating)}</span>
         </div>
+        ${reloanCount > 1 ? `<div><span class="reloan-chip">🔁 재대출 ${reloanCount}회</span>${b.first_loan_date && b.first_loan_date !== b.loan_date ? ` <span style="font-size:0.71rem;">최초 ${esc(b.first_loan_date)}</span>` : ""}</div>` : ""}
         ${k.kyobo_rating ? `<div style="font-size:0.73rem;">🍀 ${esc(k.kyobo_rating)} ${esc(k.review_count || "")} ${esc(k.emotion || "")}</div>` : ""}
         ${b.note ? `<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">📝 ${esc(b.note)}</div>` : ""}
       </div>
@@ -1084,8 +1109,9 @@ function renderLibrary(d) {
 
   let books = (cat.books || []).filter(b => {
     if (appState.activeSeries && b.series !== appState.activeSeries) return false;
-    if (acc !== "ALL" && b.account !== acc) return false;
-    if (yr !== "ALL" && !(b.loan_date || "").startsWith(yr)) return false;
+    if (acc !== "ALL" && b.account !== acc && !(b.accounts || []).includes(acc)) return false;
+    if (yr !== "ALL" && !(b.loan_date || "").startsWith(yr) && !(b.loan_history || []).some(h => (h.loan_date || "").startsWith(yr))) return false;
+    if (st === "reloan" && !((b.loan_count || 1) > 1)) return false;
     if (st === "series_only" && !b.series) return false;
     if (st === "favorite" && !b.favorite) return false;
     if (st === "rated" && !b.rating) return false;
@@ -1094,7 +1120,8 @@ function renderLibrary(d) {
     if (q) {
       const k = b.kyobo || {};
       const hay = [
-        b.title, b.series, b.author, b.publisher, b.account, b.loan_date, b.note,
+        b.title, b.series, b.author, b.publisher, b.account, ...(b.accounts || []),
+        b.loan_date, ...(b.loan_history || []).map(h => h.loan_date || ""), b.note,
         k.subtitle, k.series_info, ...(b.tags || []), ...(k.kyobo_tags || []),
       ].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
@@ -1106,6 +1133,7 @@ function renderLibrary(d) {
     books.sort((a,b) => (a.volume || 999) - (b.volume || 999) || (b.loan_date || "").localeCompare(a.loan_date || ""));
   } else if (sort === "date_desc") books.sort((a,b) => (b.loan_date || "").localeCompare(a.loan_date || ""));
   else if (sort === "date_asc") books.sort((a,b) => (a.loan_date || "").localeCompare(b.loan_date || ""));
+  else if (sort === "reloan_desc") books.sort((a,b) => ((b.loan_count || 1) - (a.loan_count || 1)) || (b.loan_date || "").localeCompare(a.loan_date || ""));
   else if (sort === "rating_desc") books.sort((a,b) => (b.rating - a.rating) || (b.loan_date || "").localeCompare(a.loan_date || ""));
   else if (sort === "title_asc") books.sort((a,b) => a.title.localeCompare(b.title, "ko"));
   else if (sort === "series_asc") books.sort((a,b) => (a.series || "ㅎ" + a.title).localeCompare(b.series || "ㅎ" + b.title, "ko") || (a.volume || 0) - (b.volume || 0));
@@ -1152,21 +1180,36 @@ function renderLibrary(d) {
       }
     }
 
+    const dedupNote = cat.total_loans_count && cat.total_loans_count > cat.books.length
+      ? ` · 중복제거(누적 대출 ${cat.total_loans_count}회 · 재대출 ${cat.reloan_books_count || 0}권)`
+      : "";
     document.getElementById("libResultCount").textContent =
-      `총 ${books.length}권 (시리즈 컬렉션 ${colCount}종 묶음 표시 중) · 컬렉션 또는 책을 클릭해 상세 정보를 확인하세요.`;
+      `총 ${books.length}권 (시리즈 컬렉션 ${colCount}종 묶음${dedupNote}) · 컬렉션 또는 책을 클릭해 상세 정보를 확인하세요.`;
     container.innerHTML = `<div class="poster-grid">${cardsHtml.join("")}</div>`;
   } else if (appState.libView === "poster") {
+    const dedupNote = cat.total_loans_count && cat.total_loans_count > cat.books.length
+      ? ` · 누적 대출 ${cat.total_loans_count}회 · 재대출 ${cat.reloan_books_count || 0}권`
+      : "";
     document.getElementById("libResultCount").textContent =
-      `검색 결과 ${books.length}권 (전체 서재 ${cat.books.length}권) · 카드를 클릭하면 교보문고 정보·별점·메모·시리즈를 관리할 수 있습니다.`;
+      `검색 결과 ${books.length}권 (서재 ${cat.books.length}권${dedupNote}) · 카드를 클릭하면 재대출 이력·교보문고 정보·별점·메모·시리즈를 관리할 수 있습니다.`;
     container.innerHTML = `<div class="poster-grid">${books.map(renderBookPosterCard).join("")}</div>`;
   } else {
-    document.getElementById("libResultCount").textContent = `검색 결과 ${books.length}권 (전체 서재 ${cat.books.length}권)`;
-    container.innerHTML = books.map(b => `
+    const dedupNote = cat.total_loans_count && cat.total_loans_count > cat.books.length
+      ? ` · 누적 대출 ${cat.total_loans_count}회 · 재대출 ${cat.reloan_books_count || 0}권`
+      : "";
+    document.getElementById("libResultCount").textContent = `검색 결과 ${books.length}권 (서재 ${cat.books.length}권${dedupNote})`;
+    container.innerHTML = books.map(b => {
+      const reloanCount = b.loan_count || 1;
+      const reloanDates = reloanCount > 1
+        ? (b.loan_history || []).map(h => h.loan_date).filter(Boolean).join(", ")
+        : "";
+      return `
       <div class="lib-list-row" data-bid="${esc(b.id)}">
         ${b.cover_url ? `<img class="list-thumb" src="${esc(b.cover_url)}" loading="lazy" alt="표지" />` : ""}
         <div style="flex:1; min-width:0;">
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:3px;">
             <span class="acc-badge" style="background:${getAccountColor(b.account)};">${esc(b.account)}</span>
+            ${reloanCount > 1 ? `<span class="reloan-chip">🔁 재대출 ${reloanCount}회</span>` : ""}
             ${b.series ? `<span class="tag-chip">📚 ${esc(b.series)}${b.volume ? " " + b.volume + "권" : ""}</span>` : ""}
             ${b.is_current ? '<span class="pill warn" style="padding:1px 7px; font-size:0.7rem;">대출중</span>' : ""}
             ${b.favorite ? "<span>❤️</span>" : ""}
@@ -1174,13 +1217,15 @@ function renderLibrary(d) {
           </div>
           <div style="font-size:0.8rem; color:var(--muted);">
             📅 대출 ${esc(b.loan_date || "-")} ${b.return_date ? `· 반납 ${esc(b.return_date)}` : ""}
+            ${reloanDates ? `· 🔁 이력(${esc(reloanDates)})` : ""}
             ${b.author ? `· ${esc(b.author)}` : ""}
             ${b.note ? `· 📝 ${esc(b.note)}` : ""}
           </div>
         </div>
         <div class="stars" style="white-space:nowrap;">${renderStars(b.rating)}</div>
       </div>
-    `).join("");
+    `;
+    }).join("");
   }
 
   container.querySelectorAll("[data-bid]").forEach(el => {
@@ -1222,6 +1267,40 @@ function openBookModal(book) {
     book.return_date ? `반납일: ${book.return_date}` : (book.is_current ? "현재 대출중" : ""),
     book.library ? `소장: ${book.library}` : "",
   ].filter(Boolean).join(" · ");
+
+  const lhBox = document.getElementById("mLoanHistoryBox");
+  const lh = book.loan_history || [];
+  if (lh.length > 1) {
+    lhBox.style.display = "block";
+    const totalN = lh.length;
+    lhBox.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <strong style="color:#7c3aed;">🔁 재대출 도서 (총 ${totalN}회 대출)</strong>
+        <span style="font-size:0.76rem; color:var(--muted);">최초 ${esc(book.first_loan_date || "-")} ~ 최근 ${esc(book.loan_date || "-")}</span>
+      </div>
+      <div class="lh-list">
+        ${lh.map((h, idx) => {
+          const round = totalN - idx;
+          const period = h.is_current
+            ? `${esc(h.loan_date || "-")} ~ <strong style="color:var(--amber);">현재 대출중${h.due_date ? " (반납 " + esc(h.due_date) + ")" : ""}</strong>`
+            : `${esc(h.loan_date || "-")}${h.return_date ? " ~ " + esc(h.return_date) : ""}`;
+          return `
+            <div class="lh-row">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <span class="reloan-chip">${round}회차${idx === 0 ? " · 최근" : ""}</span>
+                <span class="acc-badge" style="background:${getAccountColor(h.account)};">${esc(h.account)}</span>
+                <span>📅 ${period}</span>
+              </div>
+              <span style="font-size:0.74rem; color:var(--muted);">${esc(h.library || "정관도서관")}</span>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+  } else {
+    lhBox.style.display = "none";
+    lhBox.innerHTML = "";
+  }
 
   const kBox = document.getElementById("mKyoboBox");
   if (k && k.found) {

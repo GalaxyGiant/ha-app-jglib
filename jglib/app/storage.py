@@ -15,7 +15,12 @@ from typing import Any
 
 from .const import calc_d_day, make_book_id, now_kst_str, today_kst
 from .kyobo import KyoboCache, extract_series_from_kyobo_info
-from .series import build_series_summary, parse_series_and_volume
+from .series import (
+    build_series_summary,
+    normalize_book_dedup_key,
+    normalize_series_name,
+    parse_series_and_volume,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -408,21 +413,30 @@ class JglibStorage:
     def _resolve_series(
         self, rec: dict[str, Any], meta: dict[str, Any], kyobo: dict[str, Any] | None
     ) -> tuple[str | None, int | None]:
-        """수동 지정 -> 도서명 파싱 -> 교보문고 시리즈 정보 순으로 (시리즈명, 권수)를 결정한다."""
+        """수동 지정 -> 도서명 자동 파싱 -> 저장된 시리즈명 -> 교보문고 시리즈 정보 순으로 (시리즈명, 권수)를 결정한다."""
         if meta.get("series_override"):
-            return str(meta["series_override"]), meta.get("volume_override") or rec.get("volume")
-        s_name = rec.get("series")
-        vol = rec.get("volume")
-        if s_name:
-            return s_name, vol
+            return str(meta["series_override"]).strip(), meta.get("volume_override") or rec.get("volume")
+
+        # 1) 최신 패턴으로 도서명 재파싱 (기존 저장 이력의 쉼표·부제 누락 자동 보정)
+        parsed_s, parsed_v = parse_series_and_volume(rec.get("title", ""))
+        if parsed_s:
+            return parsed_s, parsed_v
+
+        # 2) 기존 저장된 시리즈명 정규화
+        stored_s = normalize_series_name(rec.get("series"))
+        if stored_s:
+            return stored_s, rec.get("volume")
+
+        # 3) 교보문고 시리즈 정보 폴백
         if kyobo and kyobo.get("series_info"):
             ks, kv = extract_series_from_kyobo_info(str(kyobo["series_info"]))
-            if ks:
-                return ks, kv
+            norm_ks = normalize_series_name(ks)
+            if norm_ks:
+                return norm_ks, kv
         return None, None
 
     def get_library_catalog(self, kyobo_cache: KyoboCache | None = None) -> dict[str, Any]:
-        """Plex 스타일 '우리 가족 서재'용 전체 도서 카탈로그 + 연도/월별 독서 통계를 반환한다."""
+        """Plex 스타일 '우리 가족 서재'용 전체 도서 카탈로그(재대출 중복 제거 + 대출이력 병합) + 통계를 반환한다."""
         current_ids = {b["id"] for b in self.library_data.get("current_loans", [])}
         current_map = {b["id"]: b for b in self.library_data.get("current_loans", [])}
         read_map = self.state_data.get("read", {})
@@ -437,10 +451,10 @@ class JglibStorage:
             else:
                 merged[bid] = dict(rec)
 
-        books: list[dict[str, Any]] = []
         years_set: set[str] = set()
         monthly_counts: dict[str, int] = {}
         member_counts: dict[str, int] = {}
+        groups: dict[str, list[dict[str, Any]]] = {}
 
         for bid, rec in merged.items():
             is_current = bid in current_ids
@@ -461,35 +475,141 @@ class JglibStorage:
             acc = str(rec.get("account") or "공통")
             member_counts[acc] = member_counts.get(acc, 0) + 1
 
+            dkey = normalize_book_dedup_key(title, s_name, vol)
+            groups.setdefault(dkey, []).append(
+                {
+                    "bid": bid,
+                    "rec": rec,
+                    "meta": meta,
+                    "kyobo": kyobo,
+                    "series": s_name,
+                    "volume": vol,
+                    "loan_date": loan_date,
+                    "account": acc,
+                    "is_current": is_current,
+                }
+            )
+
+        books: list[dict[str, Any]] = []
+        total_loans_count = 0
+        reloan_books_count = 0
+
+        for entries in groups.values():
+            # 최신순 정렬 (대출중 우선 -> 대출일 내림차순)
+            entries.sort(
+                key=lambda e: (1 if e["is_current"] else 0, e["loan_date"] or ""),
+                reverse=True,
+            )
+
+            # 동일 (계정, 대출일, 도서관) 중복 이벤트 정리
+            loan_history: list[dict[str, Any]] = []
+            seen_events: set[tuple[str, str, str]] = set()
+            for e in entries:
+                lib_name = str(e["rec"].get("library") or "정관도서관")
+                ev_key = (e["account"], e["loan_date"], lib_name)
+                if ev_key in seen_events:
+                    continue
+                seen_events.add(ev_key)
+                loan_history.append(
+                    {
+                        "id": e["bid"],
+                        "account": e["account"],
+                        "loan_date": e["loan_date"],
+                        "return_date": e["rec"].get("return_date"),
+                        "due_date": e["rec"].get("due_date"),
+                        "library": lib_name,
+                        "is_current": e["is_current"],
+                    }
+                )
+
+            rep = entries[0]
+            # 표지·교보정보는 그룹 내 존재하는 항목 우선 사용
+            best_kyobo = rep["kyobo"]
+            if not best_kyobo:
+                for e in entries[1:]:
+                    if e["kyobo"]:
+                        best_kyobo = e["kyobo"]
+                        break
+
+            # 사용자 메타(별점·즐겨찾기·메모·태그·수동시리즈) 병합
+            merged_rating = int(rep["meta"].get("rating", 0))
+            merged_fav = bool(rep["meta"].get("favorite", False))
+            merged_note = str(rep["meta"].get("note", ""))
+            merged_tags: list[str] = []
+            merged_series_ov = rep["meta"].get("series_override", "")
+            merged_vol_ov = rep["meta"].get("volume_override")
+            for e in entries:
+                m = e["meta"]
+                if not merged_rating and m.get("rating"):
+                    merged_rating = int(m["rating"])
+                if m.get("favorite"):
+                    merged_fav = True
+                if not merged_note and m.get("note"):
+                    merged_note = str(m["note"])
+                if not merged_series_ov and m.get("series_override"):
+                    merged_series_ov = str(m["series_override"])
+                if merged_vol_ov is None and m.get("volume_override") is not None:
+                    merged_vol_ov = m.get("volume_override")
+                for t in m.get("tags") or []:
+                    if t not in merged_tags:
+                        merged_tags.append(t)
+
+            # 가족 계정 목록 (최신 대출 순 중복 제거)
+            accounts_ordered: list[str] = []
+            for h in loan_history:
+                if h["account"] and h["account"] not in accounts_ordered:
+                    accounts_ordered.append(h["account"])
+
+            valid_dates = [h["loan_date"] for h in loan_history if h["loan_date"]]
+            first_loan_date = min(valid_dates) if valid_dates else ""
+            loan_count = len(loan_history)
+            is_reloan = loan_count > 1
+            total_loans_count += loan_count
+            if is_reloan:
+                reloan_books_count += 1
+
+            rec = rep["rec"]
+            bid = rep["bid"]
+            is_current = any(h["is_current"] for h in loan_history)
+            title = rec.get("title", "")
+
             books.append(
                 {
                     "id": bid,
-                    "account": acc,
+                    "all_ids": [e["bid"] for e in entries],
+                    "account": rep["account"],
+                    "accounts": accounts_ordered,
                     "title": title,
-                    "author": (kyobo.get("authors") if kyobo and kyobo.get("authors") else rec.get("author", "")),
-                    "publisher": (kyobo.get("publisher") if kyobo and kyobo.get("publisher") else rec.get("publisher", "")),
-                    "series": s_name,
-                    "volume": vol,
-                    "series_override": meta.get("series_override", ""),
-                    "volume_override": meta.get("volume_override"),
-                    "loan_date": loan_date,
+                    "author": (best_kyobo.get("authors") if best_kyobo and best_kyobo.get("authors") else rec.get("author", "")),
+                    "publisher": (best_kyobo.get("publisher") if best_kyobo and best_kyobo.get("publisher") else rec.get("publisher", "")),
+                    "series": rep["series"],
+                    "volume": rep["volume"],
+                    "series_override": merged_series_ov,
+                    "volume_override": merged_vol_ov,
+                    "loan_date": rep["loan_date"],
+                    "first_loan_date": first_loan_date,
                     "return_date": rec.get("return_date"),
                     "due_date": rec.get("due_date"),
                     "library": rec.get("library", "정관도서관"),
                     "is_current": is_current,
+                    "loan_count": loan_count,
+                    "is_reloan": is_reloan,
+                    "loan_history": loan_history,
                     "read": bool(read_map.get(bid, False)) or (not is_current),
-                    "rating": int(meta.get("rating", 0)),
-                    "favorite": bool(meta.get("favorite", False)),
-                    "note": str(meta.get("note", "")),
-                    "tags": list(meta.get("tags", [])),
-                    "cover_url": kyobo.get("cover_url", "") if kyobo else "",
-                    "kyobo": kyobo,
+                    "rating": merged_rating,
+                    "favorite": merged_fav,
+                    "note": merged_note,
+                    "tags": merged_tags,
+                    "cover_url": best_kyobo.get("cover_url", "") if best_kyobo else "",
+                    "kyobo": best_kyobo,
                 }
             )
 
         books.sort(key=lambda x: (x["loan_date"] or "", x["title"]), reverse=True)
         return {
             "total_books": len(books),
+            "total_loans_count": total_loans_count,
+            "reloan_books_count": reloan_books_count,
             "years": sorted(years_set, reverse=True),
             "monthly_counts": monthly_counts,
             "member_counts": member_counts,
