@@ -16,6 +16,7 @@ from typing import Any
 from .const import calc_d_day, make_book_id, now_kst_str, today_kst
 from .kyobo import KyoboCache, extract_series_from_kyobo_info
 from .series import (
+    build_series_canonical_map,
     build_series_summary,
     normalize_book_dedup_key,
     normalize_series_name,
@@ -474,8 +475,10 @@ class JglibStorage:
         years_set: set[str] = set()
         monthly_counts: dict[str, int] = {}
         member_counts: dict[str, int] = {}
-        groups: dict[str, list[dict[str, Any]]] = {}
 
+        # 1패스: 각 도서의 초기 시리즈·권수 해석 및 시리즈명 빈도 집계
+        raw_items: list[dict[str, Any]] = []
+        series_counts: dict[str, int] = {}
         for bid, rec in merged.items():
             is_current = bid in current_ids
             meta = meta_map.get(bid) or {}
@@ -485,6 +488,37 @@ class JglibStorage:
                 kyobo = None
 
             s_name, vol = self._resolve_series(rec, meta, kyobo)
+            if s_name:
+                series_counts[s_name] = series_counts.get(s_name, 0) + 1
+            raw_items.append(
+                {
+                    "bid": bid,
+                    "rec": rec,
+                    "meta": meta,
+                    "kyobo": kyobo,
+                    "series": s_name,
+                    "has_override": bool(meta.get("series_override")),
+                    "volume": vol,
+                    "is_current": is_current,
+                }
+            )
+
+        # 유사 시리즈명 자동 통합 맵 생성 (띄어쓰기/대소문자/앞괄호 접두어 탈락 통합)
+        canonical_map = build_series_canonical_map(series_counts)
+
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in raw_items:
+            bid = item["bid"]
+            rec = item["rec"]
+            meta = item["meta"]
+            kyobo = item["kyobo"]
+            title = rec.get("title", "")
+            s_name = item["series"]
+            if s_name and not item["has_override"]:
+                s_name = canonical_map.get(s_name, s_name)
+            vol = item["volume"]
+            is_current = item["is_current"]
+
             loan_date = str(rec.get("loan_date") or "")
             year = loan_date[:4] if len(loan_date) >= 4 and loan_date[:4].isdigit() else ""
             ym = loan_date[:7] if len(loan_date) >= 7 else ""
@@ -769,12 +803,26 @@ class JglibStorage:
                 s_name, vol = self._resolve_series(d, meta, kyobo)
                 d["series"] = s_name
                 d["volume"] = vol
+                d["_has_override"] = bool(meta.get("series_override"))
                 out.append(d)
             return out
 
+        cur_rows = _apply_override(self.library_data.get("current_loans", []))
+        hist_rows = _apply_override(list(self.library_data.get("history", {}).values()))
+
+        # 유사 시리즈명 자동 통합 맵 적용
+        series_counts: dict[str, int] = {}
+        for row in cur_rows + hist_rows:
+            if row.get("series"):
+                series_counts[row["series"]] = series_counts.get(row["series"], 0) + 1
+        canonical_map = build_series_canonical_map(series_counts)
+        for row in cur_rows + hist_rows:
+            if row.get("series") and not row.get("_has_override"):
+                row["series"] = canonical_map.get(row["series"], row["series"])
+
         series_list = build_series_summary(
-            current_loans=_apply_override(self.library_data.get("current_loans", [])),
-            history_books=_apply_override(list(self.library_data.get("history", {}).values())),
+            current_loans=cur_rows,
+            history_books=hist_rows,
             completed_series=self.state_data.get("completed_series", {}),
             imported_series=self.library_data.get("imported_series", []),
             skipped_volumes=self.state_data.get("skipped_volumes", {}),

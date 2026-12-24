@@ -70,6 +70,99 @@ def normalize_series_name(raw_series: str | None) -> str | None:
     return s
 
 
+def _compact_series_key(name: str) -> str:
+    t = (name or "").replace("：", ":").replace("＆", "&").replace("＝", "=").lower()
+    return re.sub(r"[\s.\-·:,()\[\]\"'!?~]+", "", t)
+
+
+def build_series_canonical_map(series_counts: dict[str, int]) -> dict[str, str]:
+    """띄어쓰기·대소문자 차이 및 앞 괄호 접두어 탈락으로 분리된 유사 시리즈명을 하나의 대표명으로 통합한다.
+
+    예:
+      - '흔한 남매' + '흔한남매' -> '흔한남매'
+      - '얼렁뚱땅 상식스쿨' + '타키 포오 얼렁뚱땅 상식스쿨' -> '타키 포오 얼렁뚱땅 상식스쿨'
+      - '레너드' + '비밀요원 레너드' -> '비밀요원 레너드'
+      - '킹덤스쿨' + '쿠키런 킹덤스쿨' -> '쿠키런 킹덤스쿨'
+    모호한 다중 후보(예: '세계 그림책' -> '아이노리 세계 그림책' / '웅진 세계 그림책')는 합치지 않는다.
+    """
+    if not series_counts:
+        return {}
+
+    # 1단계: 띄어쓰기·대소문자·구두점 무시 동일 키끼리 대표명 선정
+    by_compact: dict[str, list[str]] = {}
+    for name in series_counts:
+        ck = _compact_series_key(name)
+        if not ck:
+            continue
+        by_compact.setdefault(ck, []).append(name)
+
+    stage1_map: dict[str, str] = {}
+    stage1_counts: dict[str, int] = {}
+    for ck, variants in by_compact.items():
+        # 가장 권수가 많은 표기 우선, 동률이면 띄어쓰기/대문자 포함 가독성 좋은 표기 우선
+        variants.sort(
+            key=lambda s: (
+                series_counts.get(s, 0),
+                1 if " " in s else 0,
+                sum(1 for c in s if c.isupper()),
+                len(s),
+            ),
+            reverse=True,
+        )
+        canonical = variants[0]
+        total_c = sum(series_counts.get(v, 0) for v in variants)
+        stage1_counts[canonical] = total_c
+        for v in variants:
+            stage1_map[v] = canonical
+
+    # 2단계: 짧은 시리즈명이 정확히 하나의 긴 시리즈명의 접미사인 경우 긴 시리즈명으로 통합
+    canon_names = list(stage1_counts.keys())
+    canon_compact = {n: _compact_series_key(n) for n in canon_names}
+
+    stage2_map: dict[str, str] = {}
+    for short_name in canon_names:
+        sc = canon_compact[short_name]
+        if len(sc) < 3:
+            continue
+        matches: list[str] = []
+        for long_name in canon_names:
+            if long_name == short_name:
+                continue
+            lc = canon_compact[long_name]
+            if len(lc) > len(sc) and lc.endswith(sc):
+                # 3글자 짧은 이름은 띄어쓰기 경계가 있을 때만 허용, 4글자 이상은 바로 허용
+                if len(sc) >= 4 or long_name.lower().endswith(" " + short_name.lower()):
+                    matches.append(long_name)
+
+        # 최상위 긴 이름만 남기기 (A -> B -> C 체인 시 C만 남김)
+        if len(matches) > 1:
+            top_matches = [
+                m
+                for m in matches
+                if not any(
+                    other != m and canon_compact[other].endswith(canon_compact[m])
+                    for other in matches
+                )
+            ]
+            matches = top_matches
+
+        if len(matches) == 1:
+            stage2_map[short_name] = matches[0]
+
+    # 최종 매핑 조합
+    final_map: dict[str, str] = {}
+    for orig, mid in stage1_map.items():
+        target = stage2_map.get(mid, mid)
+        # 체인 해소 (최대 3단계)
+        for _ in range(3):
+            if target in stage2_map and stage2_map[target] != target:
+                target = stage2_map[target]
+            else:
+                break
+        final_map[orig] = target
+    return final_map
+
+
 def normalize_book_dedup_key(
     title: str, series: str | None = None, volume: int | None = None
 ) -> str:
