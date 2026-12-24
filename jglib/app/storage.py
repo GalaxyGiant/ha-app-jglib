@@ -410,6 +410,26 @@ class JglibStorage:
         self.save_state()
         return cur
 
+    def bulk_set_series(self, book_ids: list[str], series_name: str) -> int:
+        """여러 도서에 시리즈 컬렉션명을 일괄 지정(또는 빈 문자열로 해제)한다."""
+        meta_map = self.state_data.setdefault("book_meta", {})
+        s_clean = str(series_name or "").strip()
+        updated = 0
+        for raw_id in book_ids:
+            bid = str(raw_id or "").strip()
+            if not bid:
+                continue
+            cur = dict(meta_map.get(bid) or {})
+            if s_clean:
+                cur["series_override"] = s_clean
+            else:
+                cur.pop("series_override", None)
+            meta_map[bid] = cur
+            updated += 1
+        if updated:
+            self.save_state()
+        return updated
+
     def _resolve_series(
         self, rec: dict[str, Any], meta: dict[str, Any], kyobo: dict[str, Any] | None
     ) -> tuple[str | None, int | None]:

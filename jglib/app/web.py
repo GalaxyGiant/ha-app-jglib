@@ -546,7 +546,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button class="btn secondary sm" id="btnToggleView">📋 리스트</button>
     </div>
 
-    <div style="font-size:0.81rem; color:var(--muted); margin-bottom:10px;" id="libResultCount"></div>
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+      <div style="font-size:0.81rem; color:var(--muted);" id="libResultCount"></div>
+      <button class="btn secondary sm" id="btnOpenBulkSeries" style="display:none;">📚 검색 결과 시리즈로 묶기</button>
+    </div>
+    <div id="bulkSeriesBar" class="series-banner" style="display:none; background:var(--primary-soft); border-color:var(--primary);">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex:1;">
+        <strong style="font-size:0.86rem;" id="bulkSeriesLabel">📚 검색 결과 일괄 시리즈 묶기</strong>
+        <input type="text" id="bulkSeriesInput" style="min-width:160px; flex:1; max-width:260px;" placeholder="시리즈명 입력 (예: Maisy)" />
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button class="btn sm" id="btnApplyBulkSeries">✅ 묶기</button>
+        <button class="btn secondary sm" id="btnClearBulkSeries">🔓 해제</button>
+        <button class="btn secondary sm" id="btnCancelBulkSeries">취소</button>
+      </div>
+    </div>
     <div id="libraryContainer"></div>
   </section>
 
@@ -1105,9 +1119,10 @@ function renderLibrary(d) {
     banner.style.display = "flex";
     const sInfo = (d.series || []).find(s => s.series_name === appState.activeSeries);
     document.getElementById("activeSeriesTitle").textContent = `📚 시리즈 컬렉션: ${appState.activeSeries}`;
+    const colCountNow = (cat.books || []).filter(b => b.series === appState.activeSeries).length;
     document.getElementById("activeSeriesSub").textContent = sInfo
       ? `총 ${sInfo.total_read}권 (${sInfo.read_range}) · 추천 다음 권: ${sInfo.next_recommended_text}`
-      : "";
+      : `총 ${colCountNow}권 (무번호 시리즈 컬렉션)`;
   } else {
     banner.style.display = "none";
   }
@@ -1142,6 +1157,16 @@ function renderLibrary(d) {
   else if (sort === "rating_desc") books.sort((a,b) => (b.rating - a.rating) || (b.loan_date || "").localeCompare(a.loan_date || ""));
   else if (sort === "title_asc") books.sort((a,b) => a.title.localeCompare(b.title, "ko"));
   else if (sort === "series_asc") books.sort((a,b) => (a.series || "ㅎ" + a.title).localeCompare(b.series || "ㅎ" + b.title, "ko") || (a.volume || 0) - (b.volume || 0));
+
+  appState.lastFilteredBooks = books;
+  const bulkBtn = document.getElementById("btnOpenBulkSeries");
+  if (q && books.length >= 2 && !appState.activeSeries) {
+    bulkBtn.style.display = "inline-flex";
+    bulkBtn.textContent = `📚 검색 결과 ${books.length}권 시리즈로 묶기`;
+  } else {
+    bulkBtn.style.display = "none";
+    document.getElementById("bulkSeriesBar").style.display = "none";
+  }
 
   const container = document.getElementById("libraryContainer");
   if (books.length === 0) {
@@ -1804,6 +1829,43 @@ document.getElementById("btnExitSeries").addEventListener("click", () => {
   if (appState.data) renderLibrary(appState.data);
 });
 
+document.getElementById("btnOpenBulkSeries").addEventListener("click", () => {
+  const list = appState.lastFilteredBooks || [];
+  if (list.length < 2) return;
+  const qRaw = (document.getElementById("libSearch").value || "").trim();
+  const bar = document.getElementById("bulkSeriesBar");
+  document.getElementById("bulkSeriesLabel").textContent = `📚 검색 결과 ${list.length}권 시리즈 묶기`;
+  document.getElementById("bulkSeriesInput").value = qRaw;
+  bar.style.display = "flex";
+  document.getElementById("bulkSeriesInput").focus();
+});
+document.getElementById("btnCancelBulkSeries").addEventListener("click", () => {
+  document.getElementById("bulkSeriesBar").style.display = "none";
+});
+async function submitBulkSeries(seriesName) {
+  const list = appState.lastFilteredBooks || [];
+  if (!list.length) return;
+  const ids = [...new Set(list.flatMap(b => (b.all_ids && b.all_ids.length) ? b.all_ids : [b.id]))];
+  const res = await api("./api/books/bulk-series", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids, series_name: seriesName }),
+  });
+  document.getElementById("bulkSeriesBar").style.display = "none";
+  showToast(seriesName
+    ? `${list.length}권을 [${seriesName}] 시리즈로 묶었습니다.`
+    : `${list.length}권의 수동 시리즈 지정을 해제했습니다.`);
+  await loadData();
+}
+document.getElementById("btnApplyBulkSeries").addEventListener("click", async () => {
+  const name = document.getElementById("bulkSeriesInput").value.trim();
+  if (!name) return showToast("시리즈명을 입력하세요.");
+  await submitBulkSeries(name);
+});
+document.getElementById("btnClearBulkSeries").addEventListener("click", async () => {
+  await submitBulkSeries("");
+});
+
 document.getElementById("btnCloseModal").addEventListener("click", () => document.getElementById("bookModal").classList.remove("open"));
 document.getElementById("bookModal").addEventListener("click", e => {
   if (e.target.id === "bookModal") document.getElementById("bookModal").classList.remove("open");
@@ -2137,6 +2199,15 @@ def create_web_app(service: JglibAddonService) -> web.Application:
         )
         return web.json_response({"ok": True, "meta": meta})
 
+    async def handle_books_bulk_series(request: web.Request) -> web.Response:
+        body: dict[str, Any] = await request.json()
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not ids:
+            return web.json_response({"error": "도서 ID 목록이 필요합니다."}, status=400)
+        series_name = str(body.get("series_name") or "").strip()
+        updated = service.storage.bulk_set_series(ids, series_name)
+        return web.json_response({"ok": True, "updated": updated, "series_name": series_name})
+
     async def handle_kyobo_enrich(request: web.Request) -> web.Response:
         if service.kyobo_in_progress:
             return web.json_response({"error": "이미 교보문고 표지 수집이 진행 중입니다."}, status=409)
@@ -2286,6 +2357,7 @@ def create_web_app(service: JglibAddonService) -> web.Application:
     app.router.add_get("/api/data", handle_data)
     app.router.add_post("/api/state", handle_state)
     app.router.add_post("/api/book-meta", handle_book_meta)
+    app.router.add_post("/api/books/bulk-series", handle_books_bulk_series)
     app.router.add_post("/api/kyobo/enrich", handle_kyobo_enrich)
     app.router.add_post("/api/kyobo/fix-mismatches", handle_kyobo_fix_mismatches)
     app.router.add_post("/api/kyobo/book", handle_kyobo_book)
